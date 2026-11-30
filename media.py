@@ -1,0 +1,106 @@
+"""Media helpers: date parsing from filenames, source classification, destination layout."""
+import datetime
+import os
+import re
+
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".gif", ".dng", ".bmp", ".avif"}
+VIDEO_EXT = {".mp4", ".mov", ".3gp", ".mkv", ".webm", ".avi", ".m4v"}
+
+_PATTERNS = [
+    # IMG_20231005_123456, VID_20231005_123456, PXL_20231005_123456789, Screenshot_20231005-123456
+    re.compile(r"(?<!\d)(20\d{2}|19\d{2})(\d{2})(\d{2})[_\-T ]?(\d{2})(\d{2})(\d{2})"),
+    # 2023-10-05-12-34-56 / 2023-10-05 12.34.56 / signal-2023-10-05-123456
+    re.compile(r"(?<!\d)(20\d{2}|19\d{2})[-_.](\d{2})[-_.](\d{2})[-_. ]+(\d{2})[-_.]?(\d{2})[-_.]?(\d{2})"),
+]
+_DATE_ONLY = [
+    re.compile(r"(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)"),          # IMG-20231005-WA0001
+    re.compile(r"(?<!\d)(20\d{2})-(\d{2})-(\d{2})(?!\d)"),
+]
+_EPOCH_MS = re.compile(r"(?<!\d)(1[3-9]\d{11})(?!\d)")          # 13-digit ms timestamps
+
+
+def _valid(y, mo, d, h=0, mi=0, s=0):
+    try:
+        dt = datetime.datetime(int(y), int(mo), int(d), int(h), int(mi), int(s))
+    except ValueError:
+        return None
+    if dt.year < 1995 or dt > datetime.datetime.now() + datetime.timedelta(days=2):
+        return None
+    return dt
+
+
+def date_from_name(name):
+    for p in _PATTERNS:
+        m = p.search(name)
+        if m:
+            dt = _valid(*m.groups())
+            if dt:
+                return dt
+    m = _EPOCH_MS.search(name)
+    if m:
+        try:
+            dt = datetime.datetime.fromtimestamp(int(m.group(1)) / 1000)
+            if 2005 <= dt.year <= datetime.datetime.now().year:
+                return dt
+        except (OverflowError, OSError, ValueError):
+            pass
+    for p in _DATE_ONLY:
+        m = p.search(name)
+        if m:
+            dt = _valid(*m.groups())
+            if dt:
+                return dt.replace(hour=12)
+    return None
+
+
+def kind_of(name, is_image_ct=False, is_video_ct=False):
+    ext = os.path.splitext(name)[1].lower()
+    if ext in VIDEO_EXT:
+        return "video"
+    if ext in IMAGE_EXT:
+        return "image"
+    if is_video_ct:
+        return "video"
+    if is_image_ct:
+        return "image"
+    return None
+
+
+def source_of(path, name):
+    """Human label for where the file came from on the phone."""
+    p = (path + "/" + name).lower()
+    n = name.lower()
+    if "whatsapp" in p:
+        return "WhatsApp"
+    if "telegram" in p:
+        return "Telegram"
+    if "screenshot" in p or "screenshots" in p:
+        return "Скриншоты"
+    if "screenrecord" in p or "screen_record" in p or "screen recordings" in p:
+        return "Запись экрана"
+    if "viber" in p:
+        return "Viber"
+    if "instagram" in p:
+        return "Instagram"
+    if "vk" == path.split("/")[-1].lower() or "/vk/" in p or "vkontakte" in p:
+        return "VK"
+    if "download" in p:
+        return "Загрузки"
+    if "/camera" in p or n.startswith(("img_", "vid_", "pxl_")):
+        return "Камера"
+    top = path.split("/")[0] if path else ""
+    return top or "Другое"
+
+
+def dest_rel_path(item, layout):
+    """Relative destination path for an item. layout: 'month' | 'year' | 'day' | 'flat' | 'phone'."""
+    dt = datetime.datetime.fromisoformat(item["date"])
+    if layout == "flat":
+        return item["name"]
+    if layout == "year":
+        return os.path.join(f"{dt:%Y}", item["name"])
+    if layout == "day":
+        return os.path.join(f"{dt:%Y}", f"{dt:%Y-%m-%d}", item["name"])
+    if layout == "phone":
+        return os.path.join(*item["path"].split("/"), item["name"])
+    return os.path.join(f"{dt:%Y}", f"{dt:%Y-%m}", item["name"])

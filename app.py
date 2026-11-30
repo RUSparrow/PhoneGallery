@@ -1,0 +1,909 @@
+"""PhoneGallery — browse a phone's photos/videos like a gallery and copy them to a disk.
+
+Run:  python app.py        (opens the UI in an app window)
+"""
+import sys
+
+sys.coinit_flags = 0  # COINIT_MULTITHREADED: WPD objects are shared between server threads
+
+import datetime
+import glob
+import json
+import os
+import secrets
+import shutil
+import socket
+import string
+import subprocess
+import threading
+import time
+import traceback
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import comtypes
+
+import media
+import wpd
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC = os.path.join(APP_DIR, "static")
+DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "PhoneGallery")
+THUMB_DIR = os.path.join(DATA_DIR, "thumbs")
+VCACHE_DIR = os.path.join(DATA_DIR, "videocache")
+for _d in (DATA_DIR, THUMB_DIR, VCACHE_DIR):
+    os.makedirs(_d, exist_ok=True)
+SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+LEDGER_FILE = os.path.join(DATA_DIR, "ledger.json")
+
+PORT = int(os.environ.get("PHONEGALLERY_PORT", "8765"))
+WIFI_PORT = PORT + 1
+
+_tls = threading.local()
+
+
+def com_init():
+    if not getattr(_tls, "com", False):
+        try:
+            comtypes.CoInitializeEx(0)
+        except OSError:
+            pass
+        _tls.com = True
+
+
+def log(*a):
+    try:
+        print(datetime.datetime.now().strftime("%H:%M:%S"), *a, flush=True)
+    except Exception:
+        pass  # no console (pythonw / frozen exe)
+
+
+LAST_UI = [time.time()]
+
+
+def find_ffmpeg():
+    p = shutil.which("ffmpeg")
+    if p:
+        return p
+    pats = [os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Packages", "*FFmpeg*", "*", "bin", "ffmpeg.exe"),
+            r"C:\ffmpeg\bin\ffmpeg.exe", r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"]
+    for pat in pats:
+        hits = glob.glob(pat)
+        if hits:
+            return hits[0]
+    return None
+
+
+FFMPEG = find_ffmpeg()
+
+
+# ---------------------------------------------------------------- persistence
+class JsonFile:
+    def __init__(self, path, default):
+        self.path = path
+        self.lock = threading.Lock()
+        try:
+            with open(path, encoding="utf-8") as f:
+                self.data = json.load(f)
+        except Exception:
+            self.data = default
+
+    def save(self):
+        with self.lock:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, self.path)
+
+
+settings = JsonFile(SETTINGS_FILE, {})
+settings.data.setdefault("dest", "")
+settings.data.setdefault("layout", "month")
+ledger = JsonFile(LEDGER_FILE, {})  # {device_serial: {"name|size": "C:\\path"}}
+
+
+def item_key(it):
+    return f"{it['name']}|{it['size']}"
+
+
+# ---------------------------------------------------------------- device state
+class State:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.device = None
+        self.device_name = ""
+        self.serial = ""
+        self.items = []
+        self.scan = {"state": "idle", "folders": 0, "current": "", "error": None, "started": 0}
+        self.scan_gen = 0
+
+
+S = State()
+
+
+def serial_from_pnp(pnp):
+    parts = pnp.split("#")
+    return parts[2] if len(parts) > 2 else pnp
+
+
+def connect(pnp, name):
+    with S.lock:
+        if S.device:
+            S.device.close()
+        S.device = wpd.Device(pnp, name)
+        S.device_name = name
+        S.serial = serial_from_pnp(pnp)
+        S.items = []
+        S.scan_gen += 1
+    start_scan()
+
+
+SKIP_DIRS = {"android/data", "android/obb", "lost.dir"}
+PRIORITY = ["DCIM", "Pictures", "Movies", "Download", "Documents", "Telegram", "WhatsApp"]
+
+
+def start_scan():
+    gen = S.scan_gen
+    S.scan.update(state="scanning", folders=0, current="", error=None, started=time.time())
+    threading.Thread(target=_scan, args=(gen,), daemon=True).start()
+
+
+def _scan(gen):
+    com_init()
+    dev = S.device
+    try:
+        storages = dev.children("DEVICE")
+        for st in storages:
+            sinfo = dev.info(st)
+            tops = [(c, dev.info(c)) for c in dev.children(st)]
+            order = {n.lower(): i for i, n in enumerate(PRIORITY)}
+            tops.sort(key=lambda t: order.get((t[1]["name"] or "").lower(), 99))
+            for oid, info in tops:
+                if S.scan_gen != gen:
+                    return
+                _visit(dev, oid, info, "", gen, multi=len(storages) > 1 and sinfo["name"])
+        if S.scan_gen == gen:
+            S.scan.update(state="done", current="")
+            log(f"scan done: {len(S.items)} items in {time.time() - S.scan['started']:.1f}s")
+    except Exception as e:
+        traceback.print_exc()
+        if S.scan_gen == gen:
+            S.scan.update(state="error", error=str(e))
+
+
+def _visit(dev, oid, info, path, gen, multi=None):
+    name = info["name"] or ""
+    if info["ctype"] == wpd.CT_FOLDER or info["ctype"] == wpd.CT_FUNC:
+        sub = f"{path}/{name}" if path else name
+        low = sub.lower()
+        if name.startswith(".") or low in SKIP_DIRS:
+            return
+        S.scan["folders"] += 1
+        S.scan["current"] = sub
+        for c in dev.children(oid):
+            if S.scan_gen != gen:
+                return
+            try:
+                ci = dev.info(c)
+            except Exception:
+                continue
+            _visit(dev, c, ci, sub, gen)
+        return
+    if name.startswith(".") or not info["size"]:
+        return  # .trashed-*, .pending-*, empty
+    kind = media.kind_of(name, info["ctype"] == wpd.CT_IMAGE, info["ctype"] == wpd.CT_VIDEO)
+    if not kind:
+        return
+    dt = media.date_from_name(name)
+    dsrc = "name"
+    if not dt:
+        dt = info["modified"] or datetime.datetime(1970, 1, 1)
+        dsrc = "mtime"
+    it = {
+        "oid": oid, "name": name, "size": info["size"], "path": path, "kind": kind,
+        "source": media.source_of(path, name), "date": dt.replace(microsecond=0).isoformat(), "dsrc": dsrc,
+    }
+    with S.lock:
+        if S.scan_gen != gen:
+            return
+        it["i"] = len(S.items)
+        it["copied"] = copied_path(it) is not None
+        S.items.append(it)
+
+
+def copied_path(it):
+    """Where this item already lives on the PC (ledger or expected destination), else None."""
+    p = ledger.data.get(S.serial, {}).get(item_key(it))
+    if p and os.path.exists(p):
+        return p
+    dest = settings.data.get("dest")
+    if dest:
+        cand = os.path.join(dest, media.dest_rel_path(it, settings.data.get("layout", "month")))
+        try:
+            if os.path.getsize(cand) == it["size"]:
+                return cand
+        except OSError:
+            pass
+    return None
+
+
+def public_item(it):
+    return {k: it[k] for k in ("i", "name", "size", "path", "kind", "source", "date", "dsrc", "copied")}
+
+
+# ---------------------------------------------------------------- thumbnails / preview
+def thumb_cache_path(it):
+    safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in it["name"])
+    return os.path.join(THUMB_DIR, f"{safe}_{it['size']}.jpg")
+
+
+_ff_lock = threading.Semaphore(2)
+
+
+def video_thumb_from_file(src, out):
+    if not FFMPEG:
+        return False
+    with _ff_lock:
+        try:
+            subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-ss", "1", "-i", src, "-frames:v", "1",
+                            "-vf", "scale=320:-2", out], timeout=60, creationflags=0x08000000)
+            if not os.path.exists(out) or os.path.getsize(out) == 0:
+                subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", src, "-frames:v", "1",
+                                "-vf", "scale=320:-2", out], timeout=60, creationflags=0x08000000)
+        except Exception:
+            return False
+    return os.path.exists(out) and os.path.getsize(out) > 0
+
+
+def get_thumb(it):
+    cp = thumb_cache_path(it)
+    if os.path.exists(cp):
+        with open(cp, "rb") as f:
+            return f.read()
+    if it["kind"] == "image":
+        try:
+            data = S.device.read_all(it["oid"], thumb=True)
+            if data:
+                with open(cp, "wb") as f:
+                    f.write(data)
+                return data
+        except Exception:
+            pass
+        return None
+    # video: only possible from a local copy (phones don't expose video thumbnails over MTP)
+    local = copied_path(it) or vcache_ready(it)
+    if local and video_thumb_from_file(local, cp):
+        with open(cp, "rb") as f:
+            return f.read()
+    return None
+
+
+def vcache_path(it):
+    safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in it["name"])
+    return os.path.join(VCACHE_DIR, f"{it['size']}_{safe}")
+
+
+def vcache_ready(it):
+    p = vcache_path(it)
+    return p if os.path.exists(p) and os.path.getsize(p) == it["size"] else None
+
+
+VPREP = {}  # i -> {"done": bytes, "total": bytes, "state": "..."}
+
+
+def prepare_video(it):
+    """Make a local copy of a video so the browser can play/seek it (MTP streams can't seek)."""
+    i = it["i"]
+    if copied_path(it) or vcache_ready(it):
+        VPREP[i] = {"done": it["size"], "total": it["size"], "state": "ready"}
+        return
+    if VPREP.get(i, {}).get("state") == "loading":
+        return
+    VPREP[i] = {"done": 0, "total": it["size"], "state": "loading"}
+
+    def run():
+        com_init()
+        p = vcache_path(it)
+        try:
+            # keep cache small: drop old files when above 3 GB
+            files = sorted(glob.glob(os.path.join(VCACHE_DIR, "*")), key=os.path.getmtime)
+            total = sum(os.path.getsize(f) for f in files)
+            while files and total + it["size"] > 3 * 1024 ** 3:
+                f = files.pop(0)
+                total -= os.path.getsize(f)
+                os.remove(f)
+            with open(p + ".part", "wb") as f:
+                for ch in S.device.read_chunks(it["oid"]):
+                    f.write(ch)
+                    VPREP[i]["done"] += len(ch)
+            os.replace(p + ".part", p)
+            VPREP[i]["state"] = "ready"
+            get_thumb(it)
+        except Exception as e:
+            VPREP[i]["state"] = "error: " + str(e)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+# ---------------------------------------------------------------- transfer
+class Transfer:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.st = {"state": "idle"}
+        self.cancel = False
+
+
+T = Transfer()
+
+
+def unique_target(target):
+    base, ext = os.path.splitext(target)
+    n = 1
+    while os.path.exists(target):
+        target = f"{base} ({n}){ext}"
+        n += 1
+    return target
+
+
+def start_transfer(ids, dest, layout):
+    with T.lock:
+        if T.st.get("state") == "running":
+            raise RuntimeError("Перенос уже идёт")
+        items = [S.items[i] for i in ids if 0 <= i < len(S.items)]
+        need = sum(it["size"] for it in items if not copied_path(it))
+        os.makedirs(dest, exist_ok=True)
+        free = shutil.disk_usage(dest).free
+        if need > free:
+            raise RuntimeError(f"Не хватает места: нужно {need / 1e9:.2f} ГБ, свободно {free / 1e9:.2f} ГБ")
+        T.cancel = False
+        T.st = {"state": "running", "total_files": len(items), "done_files": 0, "copied": 0, "skipped": 0,
+                "total_bytes": sum(it["size"] for it in items), "done_bytes": 0, "current": "",
+                "cur_done": 0, "cur_total": 0, "errors": [], "started": time.time(), "dest": dest, "speed": 0}
+    threading.Thread(target=_transfer, args=(items, dest, layout), daemon=True).start()
+
+
+def _transfer(items, dest, layout):
+    com_init()
+    st = T.st
+    led = ledger.data.setdefault(S.serial, {})
+    speed_win = []
+    last_save = time.time()
+    for it in items:
+        if T.cancel:
+            break
+        st["current"] = it["name"]
+        st["cur_done"] = 0
+        st["cur_total"] = it["size"]
+        target = os.path.join(dest, media.dest_rel_path(it, layout))
+        existing = copied_path(it)
+        if existing or (os.path.exists(target) and os.path.getsize(target) == it["size"]):
+            led[item_key(it)] = existing or target
+            it["copied"] = True
+            st["skipped"] += 1
+            st["done_files"] += 1
+            st["done_bytes"] += it["size"]
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        target = unique_target(target)
+        ok = False
+        for attempt in range(3):
+            if T.cancel:
+                break
+            part = target + ".part"
+            got = 0
+            try:
+                with open(part, "wb", buffering=0) as f:
+                    for ch in S.device.read_chunks(it["oid"]):
+                        f.write(ch)
+                        got += len(ch)
+                        st["cur_done"] = got
+                        now = time.time()
+                        speed_win.append((now, len(ch)))
+                        while speed_win and now - speed_win[0][0] > 4:
+                            speed_win.pop(0)
+                        span = max(now - speed_win[0][0], 0.5)
+                        st["speed"] = sum(b for _, b in speed_win) / span
+                        if T.cancel:
+                            raise InterruptedError()
+                if got != it["size"]:
+                    raise IOError(f"размер не совпал: {got} из {it['size']}")
+                os.replace(part, target)
+                ts = datetime.datetime.fromisoformat(it["date"]).timestamp()
+                if ts > 0:
+                    os.utime(target, (ts, ts))
+                ok = True
+                break
+            except InterruptedError:
+                break
+            except Exception as e:
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+                if attempt == 2:
+                    st["errors"].append({"name": it["name"], "error": str(e)})
+                    log("transfer error", it["name"], e)
+                else:
+                    time.sleep(1.5)
+        if T.cancel:
+            try:
+                os.remove(target + ".part")
+            except OSError:
+                pass
+            break
+        st["done_files"] += 1
+        st["done_bytes"] += it["size"]
+        if ok:
+            st["copied"] += 1
+            led[item_key(it)] = target
+            it["copied"] = True
+            if it["kind"] == "video" and not os.path.exists(thumb_cache_path(it)):
+                threading.Thread(target=get_thumb, args=(it,), daemon=True).start()
+        if time.time() - last_save > 5:
+            ledger.save()
+            last_save = time.time()
+    ledger.save()
+    st["state"] = "cancelled" if T.cancel else "done"
+    st["current"] = ""
+    st["finished"] = time.time()
+    log("transfer", st["state"], st["copied"], "copied", st["skipped"], "skipped", len(st["errors"]), "errors")
+
+
+# ---------------------------------------------------------------- Wi-Fi receive
+class Wifi:
+    def __init__(self):
+        self.server = None
+        self.token = None
+        self.received = []
+        self.active = {}
+
+
+W = Wifi()
+
+
+def lan_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))  # no packet is sent; picks the outward interface
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def wifi_start():
+    if not W.server:
+        W.token = secrets.token_urlsafe(6)
+        W.server = ThreadingHTTPServer(("0.0.0.0", WIFI_PORT), WifiHandler)
+        W.server.daemon_threads = True
+        threading.Thread(target=W.server.serve_forever, daemon=True).start()
+    url = f"http://{lan_ip()}:{WIFI_PORT}/w/{W.token}"
+    try:
+        import segno
+        qr = segno.make(url, error="m").svg_inline(scale=6, dark="#111", light="#fff")
+    except Exception:
+        qr = ""
+    return {"on": True, "url": url, "qr": qr}
+
+
+def wifi_stop():
+    if W.server:
+        srv = W.server
+        W.server = None
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+    return {"on": False}
+
+
+# ---------------------------------------------------------------- misc helpers
+def list_drives():
+    out = []
+    for letter in string.ascii_uppercase:
+        root = f"{letter}:\\"
+        if os.path.exists(root):
+            try:
+                du = shutil.disk_usage(root)
+            except OSError:
+                continue
+            label = ""
+            try:
+                buf = __import__("ctypes").create_unicode_buffer(261)
+                __import__("ctypes").windll.kernel32.GetVolumeInformationW(root, buf, 261, None, None, None, None, 0)
+                label = buf.value
+            except Exception:
+                pass
+            dtype = __import__("ctypes").windll.kernel32.GetDriveTypeW(root)
+            out.append({"root": root, "label": label, "free": du.free, "total": du.total,
+                        "removable": dtype == 2 or (dtype == 3 and letter not in "C")})
+    return out
+
+
+def pick_folder(initial):
+    res = {}
+
+    def run():
+        import tkinter
+        from tkinter import filedialog
+        r = tkinter.Tk()
+        r.withdraw()
+        r.attributes("-topmost", True)
+        res["path"] = filedialog.askdirectory(initialdir=initial or None, title="Куда сохранять фото и видео")
+        r.destroy()
+
+    t = threading.Thread(target=run)
+    t.start()
+    t.join()
+    p = res.get("path") or ""
+    return os.path.normpath(p) if p else ""
+
+
+# ---------------------------------------------------------------- HTTP
+class Base(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def send_json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_bytes(self, data, ctype, cache=True):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        if cache:
+            self.send_header("Cache-Control", "max-age=3600")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_file(self, path, ctype):
+        size = os.path.getsize(path)
+        rng = self.headers.get("Range")
+        start, end = 0, size - 1
+        if rng and rng.startswith("bytes="):
+            a, _, b = rng[6:].split(",")[0].partition("-")
+            if a:
+                start = int(a)
+                end = int(b) if b else size - 1
+            else:
+                start = size - int(b)
+            end = min(end, size - 1)
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        else:
+            self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.end_headers()
+        with open(path, "rb") as f:
+            f.seek(start)
+            left = end - start + 1
+            while left > 0:
+                ch = f.read(min(1 << 20, left))
+                if not ch:
+                    break
+                try:
+                    self.wfile.write(ch)
+                except (ConnectionError, OSError):
+                    return
+                left -= len(ch)
+
+    def read_json(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n) or b"{}") if n else {}
+
+
+MIME = {".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8",
+        ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon"}
+
+
+def mime_of(name):
+    ext = os.path.splitext(name)[1].lower()
+    return {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif",
+            ".webp": "image/webp", ".heic": "image/heic", ".heif": "image/heif", ".bmp": "image/bmp",
+            ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime", ".3gp": "video/3gpp",
+            ".webm": "video/webm", ".mkv": "video/x-matroska", ".avi": "video/x-msvideo"}.get(ext, "application/octet-stream")
+
+
+class Handler(Base):
+    def _item(self, q):
+        i = int(q.get("i", ["-1"])[0])
+        if 0 <= i < len(S.items):
+            return S.items[i]
+        return None
+
+    def do_GET(self):
+        com_init()
+        LAST_UI[0] = time.time()
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        p = u.path
+        try:
+            if p == "/" or p.startswith("/static/"):
+                name = "index.html" if p == "/" else p[len("/static/"):]
+                fp = os.path.normpath(os.path.join(STATIC, name))
+                if not fp.startswith(STATIC) or not os.path.isfile(fp):
+                    return self.send_error(404)
+                with open(fp, "rb") as f:
+                    return self.send_bytes(f.read(), MIME.get(os.path.splitext(fp)[1], "application/octet-stream"), cache=False)
+            if p == "/api/devices":
+                devs = [{"pnp": a, "name": b} for a, b in wpd.list_devices()]
+                return self.send_json({"devices": devs, "connected": S.device.pnp_id if S.device else None,
+                                       "name": S.device_name})
+            if p == "/api/state":
+                since = int(q.get("since", ["0"])[0])
+                with S.lock:
+                    new = [public_item(it) for it in S.items[since:]]
+                    total = len(S.items)
+                return self.send_json({"scan": S.scan, "since": since, "total": total, "items": new,
+                                       "gen": S.scan_gen, "device": S.device_name, "settings": settings.data,
+                                       "ffmpeg": bool(FFMPEG)})
+            if p == "/api/copied":
+                return self.send_json({"copied": [it["i"] for it in S.items if it.get("copied")]})
+            if p == "/api/thumb":
+                it = self._item(q)
+                data = get_thumb(it) if it else None
+                if not data:
+                    self.send_response(204)
+                    self.send_header("Content-Length", "0")
+                    return self.end_headers()
+                return self.send_bytes(data, "image/jpeg")
+            if p == "/api/view":
+                it = self._item(q)
+                if not it:
+                    return self.send_error(404)
+                local = copied_path(it) or (vcache_ready(it) if it["kind"] == "video" else None)
+                if local:
+                    return self.send_file(local, mime_of(it["name"]))
+                if it["kind"] == "video":
+                    return self.send_error(409, "prepare first")
+                data = S.device.read_all(it["oid"])
+                return self.send_bytes(data, mime_of(it["name"]))
+            if p == "/api/video_prep":
+                it = self._item(q)
+                prepare_video(it)
+                return self.send_json(VPREP.get(it["i"], {}))
+            if p == "/api/transfer":
+                return self.send_json(T.st)
+            if p == "/api/drives":
+                return self.send_json({"drives": list_drives()})
+            if p == "/api/wifi":
+                return self.send_json({"on": bool(W.server), "received": W.received[-200:],
+                                       "active": list(W.active.values())})
+            return self.send_error(404)
+        except (ConnectionError, BrokenPipeError):
+            pass
+        except Exception as e:
+            traceback.print_exc()
+            try:
+                self.send_json({"error": str(e)}, 500)
+            except Exception:
+                pass
+
+    def do_POST(self):
+        com_init()
+        p = urllib.parse.urlparse(self.path).path
+        try:
+            body = self.read_json()
+            if p == "/api/connect":
+                devs = dict(wpd.list_devices())
+                connect(body["pnp"], devs.get(body["pnp"], ""))
+                return self.send_json({"ok": True})
+            if p == "/api/rescan":
+                with S.lock:
+                    S.items = []
+                    S.scan_gen += 1
+                start_scan()
+                return self.send_json({"ok": True})
+            if p == "/api/settings":
+                for k in ("dest", "layout", "thumb", "theme"):
+                    if k in body:
+                        settings.data[k] = body[k]
+                settings.save()
+                for it in S.items:
+                    it["copied"] = copied_path(it) is not None
+                return self.send_json(settings.data)
+            if p == "/api/pickfolder":
+                path = pick_folder(settings.data.get("dest"))
+                if path:
+                    settings.data["dest"] = path
+                    settings.save()
+                    for it in S.items:
+                        it["copied"] = copied_path(it) is not None
+                return self.send_json({"dest": settings.data.get("dest", "")})
+            if p == "/api/transfer":
+                dest = body.get("dest") or settings.data.get("dest")
+                if not dest:
+                    return self.send_json({"error": "Сначала выберите папку назначения"}, 400)
+                start_transfer(body["ids"], dest, body.get("layout") or settings.data.get("layout", "month"))
+                return self.send_json({"ok": True})
+            if p == "/api/transfer/cancel":
+                T.cancel = True
+                return self.send_json({"ok": True})
+            if p == "/api/open":
+                target = body.get("path") or settings.data.get("dest")
+                if body.get("i") is not None:
+                    cp = copied_path(S.items[int(body["i"])])
+                    if cp:
+                        subprocess.Popen(["explorer", "/select,", cp])
+                        return self.send_json({"ok": True})
+                if target and os.path.isdir(target):
+                    os.startfile(target)
+                return self.send_json({"ok": True})
+            if p == "/api/wifi/start":
+                if not settings.data.get("dest"):
+                    return self.send_json({"error": "Сначала выберите папку назначения"}, 400)
+                return self.send_json(wifi_start())
+            if p == "/api/wifi/stop":
+                return self.send_json(wifi_stop())
+            return self.send_error(404)
+        except Exception as e:
+            traceback.print_exc()
+            self.send_json({"error": str(e)}, 500)
+
+
+class WifiHandler(Base):
+    """Served on the LAN. Only paths under /w/<token>/ work."""
+
+    def _ok(self):
+        parts = urllib.parse.urlparse(self.path).path.strip("/").split("/")
+        return len(parts) >= 2 and parts[0] == "w" and W.token and secrets.compare_digest(parts[1], W.token), parts
+
+    def do_GET(self):
+        ok, parts = self._ok()
+        if not ok:
+            return self.send_error(404)
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if len(parts) == 2:
+            with open(os.path.join(STATIC, "wifi.html"), "rb") as f:
+                return self.send_bytes(f.read(), "text/html; charset=utf-8", cache=False)
+        if parts[2] == "check":
+            name = os.path.basename(q.get("name", [""])[0])
+            size = int(q.get("size", ["0"])[0])
+            it = self._mk_item(name, size, q.get("lm", ["0"])[0])
+            target = os.path.join(settings.data["dest"], media.dest_rel_path(it, settings.data.get("layout", "month")))
+            exists = os.path.exists(target) and os.path.getsize(target) == size
+            return self.send_json({"exists": exists})
+        return self.send_error(404)
+
+    @staticmethod
+    def _mk_item(name, size, lm):
+        dt = media.date_from_name(name)
+        if not dt:
+            try:
+                dt = datetime.datetime.fromtimestamp(int(lm) / 1000)
+            except (ValueError, OSError, OverflowError):
+                dt = datetime.datetime.now()
+        return {"name": name, "size": size, "date": dt.replace(microsecond=0).isoformat(), "path": "WiFi"}
+
+    def do_POST(self):
+        ok, parts = self._ok()
+        if not ok or len(parts) < 3 or parts[2] != "upload":
+            return self.send_error(404)
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        name = os.path.basename(q.get("name", ["file"])[0]).strip() or "file"
+        name = "".join(ch for ch in name if ch not in '<>:"/\\|?*')
+        size = int(self.headers.get("Content-Length") or 0)
+        it = self._mk_item(name, size, q.get("lm", ["0"])[0])
+        dest = settings.data["dest"]
+        target = os.path.join(dest, media.dest_rel_path(it, settings.data.get("layout", "month")))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if os.path.exists(target) and os.path.getsize(target) == size:
+            # drain body
+            left = size
+            while left > 0:
+                ch = self.rfile.read(min(1 << 20, left))
+                if not ch:
+                    break
+                left -= len(ch)
+            return self.send_json({"ok": True, "skipped": True})
+        target = unique_target(target)
+        key = secrets.token_hex(4)
+        W.active[key] = {"name": name, "size": size, "done": 0}
+        part = target + ".part"
+        got = 0
+        try:
+            with open(part, "wb") as f:
+                left = size
+                while left > 0:
+                    ch = self.rfile.read(min(1 << 20, left))
+                    if not ch:
+                        break
+                    f.write(ch)
+                    got += len(ch)
+                    left -= len(ch)
+                    W.active[key]["done"] = got
+            if got != size:
+                raise IOError("соединение прервалось")
+            os.replace(part, target)
+            ts = datetime.datetime.fromisoformat(it["date"]).timestamp()
+            os.utime(target, (ts, ts))
+            W.received.append({"name": name, "size": size, "path": target, "t": time.time()})
+            self.send_json({"ok": True})
+        except Exception as e:
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            self.send_json({"ok": False, "error": str(e)}, 500)
+        finally:
+            W.active.pop(key, None)
+
+    log_message = Base.log_message
+
+
+def open_ui(url):
+    edge = None
+    for base in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA")):
+        if base:
+            c = os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe")
+            if os.path.exists(c):
+                edge = c
+                break
+    if edge:
+        prof = os.path.join(DATA_DIR, "edge-profile")
+        subprocess.Popen([edge, f"--app={url}", f"--user-data-dir={prof}", "--window-size=1400,900",
+                          "--no-first-run", "--no-default-browser-check"])
+    else:
+        import webbrowser
+        webbrowser.open(url)
+
+
+def auto_connect():
+    """Connect to the first phone-like device once, without user action."""
+    com_init()
+    try:
+        devs = wpd.list_devices()
+    except Exception:
+        return
+    for pnp, name in devs:
+        if "usb" in pnp.lower():
+            try:
+                connect(pnp, name)
+                log("connected", name)
+            except Exception as e:
+                log("connect failed", name, e)
+            return
+
+
+def watchdog(srv):
+    """Exit when the UI window has been closed for a while and nothing is running."""
+    while True:
+        time.sleep(10)
+        busy = T.st.get("state") == "running" or W.server is not None
+        if busy:
+            LAST_UI[0] = time.time()
+        elif time.time() - LAST_UI[0] > 60:
+            log("UI closed, exiting")
+            os._exit(0)
+
+
+def main():
+    com_init()
+    url = f"http://127.0.0.1:{PORT}/"
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    except OSError:
+        open_ui(url)  # already running: just show the window
+        return
+    srv.daemon_threads = True
+    log("PhoneGallery on", url, "ffmpeg:", FFMPEG or "not found")
+    threading.Thread(target=auto_connect, daemon=True).start()
+    if "--no-browser" not in sys.argv:
+        open_ui(url)
+        threading.Thread(target=watchdog, args=(srv,), daemon=True).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

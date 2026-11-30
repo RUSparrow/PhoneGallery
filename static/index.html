@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>PhoneGallery</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><rect x='2' y='4' width='20' height='16' rx='3' fill='%234f8cff'/><circle cx='8' cy='10' r='2' fill='white'/><path d='M4 18l5-5 3 3 4-4 4 6z' fill='white'/></svg>">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header id="top">
+  <div class="brand">
+    <svg viewBox="0 0 24 24" width="22" height="22"><rect x="2" y="4" width="20" height="16" rx="3" fill="var(--accent)"/><circle cx="8" cy="10" r="2" fill="#fff"/><path d="M4 18l5-5 3 3 4-4 4 6z" fill="#fff"/></svg>
+    <span>PhoneGallery</span>
+  </div>
+  <div class="device">
+    <select id="devSel" title="Устройство"></select>
+    <span id="scanInfo" class="muted"></span>
+    <button id="rescan" class="ghost" title="Пересканировать">⟳</button>
+  </div>
+  <div class="filters">
+    <div class="seg" id="kindSeg">
+      <button data-k="all" class="on">Все</button><button data-k="image">Фото</button><button data-k="video">Видео</button>
+    </div>
+    <label class="chk"><input type="checkbox" id="onlyNew"> Только не перенесённые</label>
+    <select id="srcSel" title="Источник"><option value="">Все источники</option></select>
+    <input type="range" id="zoom" min="90" max="260" value="150" title="Размер плиток">
+    <button id="wifiBtn" class="ghost" title="Приём по Wi-Fi">📶 Wi-Fi</button>
+  </div>
+</header>
+
+<main id="main">
+  <div id="empty" class="empty">
+    <div class="big">📱</div>
+    <h2>Подключите телефон по USB-кабелю</h2>
+    <p>На телефоне в уведомлении «USB» выберите <b>«Передача файлов»</b> (MTP). Телефон должен быть разблокирован.</p>
+    <p class="muted">Или нажмите <b>📶 Wi-Fi</b> вверху, чтобы отправить фото с телефона без кабеля.</p>
+  </div>
+  <div id="gallery"></div>
+</main>
+<nav id="rail"></nav>
+<div id="railTip"></div>
+
+<footer id="bar">
+  <div class="sel">
+    <span id="selInfo">Ничего не выбрано</span>
+    <button id="selNew" class="ghost">Выбрать все новые</button>
+    <button id="selClear" class="ghost">Снять выбор</button>
+  </div>
+  <div class="dest">
+    <button id="destBtn" class="ghost" title="Папка назначения">📁 <span id="destTxt">Выбрать папку…</span></button>
+    <button id="goBtn" class="primary" disabled>Перенести</button>
+  </div>
+</footer>
+
+<div id="xfer" class="panel hidden">
+  <div class="xhead"><b id="xTitle">Перенос</b><button id="xClose" class="ghost">✕</button></div>
+  <div class="prog"><div id="xBar"></div></div>
+  <div id="xStats" class="muted"></div>
+  <div class="prog thin"><div id="xCurBar"></div></div>
+  <div id="xCur" class="muted ell"></div>
+  <div id="xErr"></div>
+  <div class="xbtns"><button id="xCancel" class="ghost">Остановить</button><button id="xOpen" class="ghost hidden">Открыть папку</button></div>
+</div>
+
+<div id="lb" class="hidden">
+  <button class="lbx" id="lbClose">✕</button>
+  <button class="lbn" id="lbPrev">‹</button>
+  <div id="lbStage"></div>
+  <button class="lbn r" id="lbNext">›</button>
+  <div id="lbInfo"></div>
+</div>
+
+<div id="modal" class="hidden"><div class="mbox" id="mbox"></div></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

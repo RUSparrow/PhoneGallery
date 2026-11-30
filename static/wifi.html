@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Отправить на ПК</title>
+<style>
+  body { margin: 0; font: 16px/1.4 system-ui, sans-serif; background: #0f1115; color: #e8eaf0; }
+  .wrap { padding: 20px 16px 40px; max-width: 640px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  .muted { color: #8b93a5; font-size: 14px; }
+  label.pick { display: block; text-align: center; background: #4f8cff; color: #fff; font-weight: 600; padding: 18px; border-radius: 14px; margin: 18px 0 10px; font-size: 18px; }
+  input[type=file] { display: none; }
+  .tot { margin: 14px 0 6px; font-weight: 600; }
+  .bar { height: 10px; background: #1e222b; border-radius: 6px; overflow: hidden; }
+  .bar div { height: 100%; width: 0; background: #4f8cff; transition: width .2s; }
+  ul { list-style: none; padding: 0; margin: 14px 0; }
+  li { display: flex; justify-content: space-between; gap: 10px; padding: 8px 0; border-bottom: 1px solid #2a2f3a; font-size: 14px; }
+  li .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  li .s { flex: none; color: #8b93a5; }
+  li.ok .s { color: #2fbf71; } li.err .s { color: #ff5a5f; }
+  button { background: #1e222b; color: #e8eaf0; border: 1px solid #2a2f3a; border-radius: 10px; padding: 10px 16px; font: inherit; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>📤 Отправить фото на компьютер</h1>
+  <div class="muted">Выберите фото и видео — они сохранятся на компьютере по датам. Большие видео тоже можно. Не выключайте экран, пока идёт отправка.</div>
+  <label class="pick">Выбрать фото и видео<input type="file" id="f" multiple accept="image/*,video/*"></label>
+  <div class="tot" id="tot"></div>
+  <div class="bar"><div id="bar"></div></div>
+  <ul id="list"></ul>
+  <button id="retry" style="display:none">Повторить неудачные</button>
+</div>
+<script>
+const base = location.pathname.replace(/\/$/, "");
+const $ = (s) => document.querySelector(s);
+let queue = [], busy = false, totalBytes = 0, doneBytes = 0;
+const fmt = (b) => { const u = ["Б","КБ","МБ","ГБ"]; let i = 0; while (b >= 1024 && i < 3) { b /= 1024; i++; } return (i >= 2 ? b.toFixed(1) : Math.round(b)) + " " + u[i]; };
+function upd() {
+  const done = queue.filter(q => q.state === "ok" || q.state === "skip").length;
+  $("#tot").textContent = queue.length ? `${done} из ${queue.length} · ${fmt(doneBytes)} из ${fmt(totalBytes)}` : "";
+  $("#bar").style.width = (totalBytes ? doneBytes / totalBytes * 100 : 0) + "%";
+  $("#retry").style.display = queue.some(q => q.state === "err") && !busy ? "" : "none";
+}
+$("#f").onchange = (e) => {
+  for (const file of e.target.files) {
+    const li = document.createElement("li"); li.innerHTML = `<span class="n"></span><span class="s">в очереди</span>`;
+    li.firstChild.textContent = file.name; $("#list").appendChild(li);
+    queue.push({ file, li, state: "wait" }); totalBytes += file.size;
+  }
+  e.target.value = ""; upd(); run();
+};
+$("#retry").onclick = () => { queue.forEach(q => { if (q.state === "err") q.state = "wait"; }); run(); };
+function send(q) {
+  return new Promise((res) => {
+    const f = q.file, s = q.li.lastChild;
+    const qs = `name=${encodeURIComponent(f.name)}&lm=${f.lastModified}&size=${f.size}`;
+    fetch(`${base}/check?${qs}`).then(r => r.json()).then(c => {
+      if (c.exists) { q.state = "skip"; q.li.className = "ok"; s.textContent = "уже есть"; doneBytes += f.size; return res(); }
+      const x = new XMLHttpRequest();
+      x.open("POST", `${base}/upload?${qs}`);
+      let last = 0;
+      x.upload.onprogress = (ev) => { doneBytes += ev.loaded - last; last = ev.loaded; s.textContent = Math.floor(ev.loaded / f.size * 100) + "%"; upd(); };
+      x.onload = () => {
+        if (x.status === 200) { q.state = "ok"; q.li.className = "ok"; s.textContent = "✓"; doneBytes += f.size - last; }
+        else { q.state = "err"; q.li.className = "err"; s.textContent = "ошибка"; doneBytes -= last; }
+        res();
+      };
+      x.onerror = () => { q.state = "err"; q.li.className = "err"; s.textContent = "ошибка сети"; doneBytes -= last; res(); };
+      x.send(f);
+    }).catch(() => { q.state = "err"; q.li.className = "err"; s.textContent = "нет связи с ПК"; res(); });
+  });
+}
+async function run() {
+  if (busy) return; busy = true;
+  for (const q of queue) if (q.state === "wait") { q.li.lastChild.textContent = "…"; await send(q); upd(); }
+  busy = false; upd();
+}
+</script>
+</body>
+</html>
