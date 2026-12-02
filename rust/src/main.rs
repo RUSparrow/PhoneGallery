@@ -1,0 +1,1201 @@
+﻿//! PhoneGallery (Rust build) — browse a phone's photos/videos like a gallery and copy them to a disk.
+//! Same HTTP API and UI (../static) as the Python version.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod media;
+mod sys;
+mod wpd;
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use chrono::{Local, NaiveDateTime, TimeZone};
+use serde_json::{json, Map, Value};
+use tiny_http::{Header, Request, Response, Server, StatusCode};
+
+const INDEX_HTML: &str = include_str!("../../static/index.html");
+const APP_JS: &str = include_str!("../../static/app.js");
+const STYLE_CSS: &str = include_str!("../../static/style.css");
+const WIFI_HTML: &str = include_str!("../../static/wifi.html");
+
+// ---------------------------------------------------------------- basics
+fn now_f() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+pub fn log(msg: &str) {
+    let _ = writeln!(std::io::stderr(), "{} {}", Local::now().format("%H:%M:%S"), msg);
+}
+
+struct Paths {
+    data: PathBuf,
+    thumbs: PathBuf,
+    vcache: PathBuf,
+}
+
+fn paths() -> &'static Paths {
+    static P: OnceLock<Paths> = OnceLock::new();
+    P.get_or_init(|| {
+        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        let data = base.join("PhoneGallery");
+        let p = Paths { thumbs: data.join("thumbs"), vcache: data.join("videocache"), data };
+        for d in [&p.data, &p.thumbs, &p.vcache] {
+            let _ = fs::create_dir_all(d);
+        }
+        p
+    })
+}
+
+fn port() -> u16 {
+    std::env::var("PHONEGALLERY_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(8765)
+}
+
+fn ffmpeg() -> Option<&'static PathBuf> {
+    static F: OnceLock<Option<PathBuf>> = OnceLock::new();
+    F.get_or_init(sys::find_ffmpeg).as_ref()
+}
+
+// ---------------------------------------------------------------- persistence
+struct JsonFile {
+    path: PathBuf,
+    data: Mutex<Map<String, Value>>,
+}
+
+impl JsonFile {
+    fn load(path: PathBuf) -> JsonFile {
+        let data = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        JsonFile { path, data: Mutex::new(data) }
+    }
+    fn save(&self) {
+        let txt = serde_json::to_string_pretty(&*self.data.lock().unwrap()).unwrap_or_default();
+        let tmp = self.path.with_extension("json.tmp");
+        if fs::write(&tmp, txt).is_ok() {
+            let _ = fs::rename(&tmp, &self.path);
+        }
+    }
+}
+
+fn settings() -> &'static JsonFile {
+    static S: OnceLock<JsonFile> = OnceLock::new();
+    S.get_or_init(|| {
+        let f = JsonFile::load(paths().data.join("settings.json"));
+        {
+            let mut d = f.data.lock().unwrap();
+            d.entry("dest").or_insert(json!(""));
+            d.entry("layout").or_insert(json!("month"));
+        }
+        f
+    })
+}
+
+fn ledger() -> &'static JsonFile {
+    static L: OnceLock<JsonFile> = OnceLock::new();
+    L.get_or_init(|| JsonFile::load(paths().data.join("ledger.json")))
+}
+
+fn setting(k: &str) -> String {
+    settings().data.lock().unwrap().get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
+}
+
+fn layout() -> String {
+    let l = setting("layout");
+    if l.is_empty() {
+        "month".into()
+    } else {
+        l
+    }
+}
+
+// ---------------------------------------------------------------- device state
+#[derive(Clone)]
+struct Item {
+    i: usize,
+    oid: String,
+    name: String,
+    size: u64,
+    path: String,
+    kind: &'static str,
+    source: String,
+    date: NaiveDateTime,
+    dsrc: &'static str,
+    copied: bool,
+}
+
+impl Item {
+    fn key(&self) -> String {
+        format!("{}|{}", self.name, self.size)
+    }
+    fn public(&self) -> Value {
+        json!({"i": self.i, "name": self.name, "size": self.size, "path": self.path, "kind": self.kind,
+               "source": self.source, "date": self.date.format("%Y-%m-%dT%H:%M:%S").to_string(),
+               "dsrc": self.dsrc, "copied": self.copied})
+    }
+    fn rel(&self, layout: &str) -> PathBuf {
+        media::dest_rel_path(&self.name, &self.path, &self.date, layout)
+    }
+}
+
+struct St {
+    device: Option<Arc<wpd::Device>>,
+    device_name: String,
+    serial: String,
+    items: Vec<Item>,
+    scan: Value,
+    gen: u64,
+}
+
+fn state() -> &'static Mutex<St> {
+    static S: OnceLock<Mutex<St>> = OnceLock::new();
+    S.get_or_init(|| {
+        Mutex::new(St {
+            device: None,
+            device_name: String::new(),
+            serial: String::new(),
+            items: vec![],
+            scan: json!({"state": "idle", "folders": 0, "current": "", "error": null, "started": 0}),
+            gen: 0,
+        })
+    })
+}
+
+fn device() -> Option<Arc<wpd::Device>> {
+    state().lock().unwrap().device.clone()
+}
+
+fn serial_from_pnp(pnp: &str) -> String {
+    pnp.split('#').nth(2).unwrap_or(pnp).to_string()
+}
+
+fn connect(pnp: &str, name: &str) -> Result<(), String> {
+    let dev = Arc::new(wpd::Device::open(pnp)?);
+    {
+        let mut s = state().lock().unwrap();
+        if let Some(old) = s.device.take() {
+            old.close();
+        }
+        s.device = Some(dev);
+        s.device_name = name.to_string();
+        s.serial = serial_from_pnp(pnp);
+        s.items.clear();
+        s.gen += 1;
+    }
+    start_scan();
+    Ok(())
+}
+
+const SKIP_DIRS: &[&str] = &["android/data", "android/obb", "lost.dir"];
+const PRIORITY: &[&str] = &["dcim", "pictures", "movies", "download", "documents", "telegram", "whatsapp"];
+
+fn start_scan() {
+    let (gen, dev) = {
+        let mut s = state().lock().unwrap();
+        s.scan = json!({"state": "scanning", "folders": 0, "current": "", "error": null, "started": now_f()});
+        (s.gen, s.device.clone())
+    };
+    let Some(dev) = dev else { return };
+    std::thread::spawn(move || {
+        wpd::com_init();
+        let t0 = Instant::now();
+        let r = scan(&dev, gen);
+        let mut s = state().lock().unwrap();
+        if s.gen != gen {
+            return;
+        }
+        match r {
+            Ok(()) => {
+                s.scan["state"] = json!("done");
+                s.scan["current"] = json!("");
+                log(&format!("scan done: {} items in {:.1}s", s.items.len(), t0.elapsed().as_secs_f64()));
+            }
+            Err(e) => {
+                s.scan["state"] = json!("error");
+                s.scan["error"] = json!(e);
+            }
+        }
+    });
+}
+
+fn scan(dev: &wpd::Device, gen: u64) -> Result<(), String> {
+    for st in dev.children("DEVICE")? {
+        let mut tops: Vec<(String, wpd::Info)> =
+            dev.children(&st)?.into_iter().filter_map(|c| dev.info(&c).ok().map(|i| (c, i))).collect();
+        let order = |n: &str| PRIORITY.iter().position(|p| *p == n.to_lowercase()).unwrap_or(99);
+        tops.sort_by_key(|(_, i)| order(&i.name));
+        for (oid, info) in tops {
+            if state().lock().unwrap().gen != gen {
+                return Ok(());
+            }
+            visit(dev, &oid, &info, "", gen);
+        }
+    }
+    Ok(())
+}
+
+fn visit(dev: &wpd::Device, oid: &str, info: &wpd::Info, path: &str, gen: u64) {
+    let name = &info.name;
+    if info.ctype == Some(wpd::CT_FOLDER) || info.ctype == Some(wpd::CT_FUNC) {
+        let sub = if path.is_empty() { name.clone() } else { format!("{path}/{name}") };
+        if name.starts_with('.') || SKIP_DIRS.contains(&sub.to_lowercase().as_str()) {
+            return;
+        }
+        {
+            let mut s = state().lock().unwrap();
+            if s.gen != gen {
+                return;
+            }
+            let f = s.scan["folders"].as_u64().unwrap_or(0) + 1;
+            s.scan["folders"] = json!(f);
+            s.scan["current"] = json!(sub);
+        }
+        let Ok(kids) = dev.children(oid) else { return };
+        for c in kids {
+            if state().lock().unwrap().gen != gen {
+                return;
+            }
+            if let Ok(ci) = dev.info(&c) {
+                visit(dev, &c, &ci, &sub, gen);
+            }
+        }
+        return;
+    }
+    if name.starts_with('.') || info.size == 0 {
+        return;
+    }
+    let Some(kind) = media::kind_of(name, info.ctype == Some(wpd::CT_IMAGE), info.ctype == Some(wpd::CT_VIDEO))
+    else {
+        return;
+    };
+    let (date, dsrc) = match media::date_from_name(name) {
+        Some(d) => (d, "name"),
+        None => (info.modified.unwrap_or_default(), "mtime"),
+    };
+    let mut it = Item {
+        i: 0,
+        oid: oid.to_string(),
+        name: name.clone(),
+        size: info.size,
+        path: path.to_string(),
+        kind,
+        source: media::source_of(path, name),
+        date,
+        dsrc,
+        copied: false,
+    };
+    let mut s = state().lock().unwrap();
+    if s.gen != gen {
+        return;
+    }
+    it.i = s.items.len();
+    it.copied = copied_path(&s.serial, &it).is_some();
+    s.items.push(it);
+}
+
+fn file_size(p: &Path) -> Option<u64> {
+    fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len())
+}
+
+/// Where this item already lives on the PC (ledger or expected destination).
+fn copied_path(serial: &str, it: &Item) -> Option<PathBuf> {
+    let led = ledger().data.lock().unwrap().get(serial).and_then(|m| m.get(it.key())).and_then(|v| v.as_str()).map(PathBuf::from);
+    if let Some(p) = led {
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let dest = setting("dest");
+    if !dest.is_empty() {
+        let cand = Path::new(&dest).join(it.rel(&layout()));
+        if file_size(&cand) == Some(it.size) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn serial() -> String {
+    state().lock().unwrap().serial.clone()
+}
+
+fn refresh_copied() {
+    let mut s = state().lock().unwrap();
+    let serial = s.serial.clone();
+    for it in s.items.iter_mut() {
+        it.copied = copied_path(&serial, it).is_some();
+    }
+}
+
+fn get_item(i: i64) -> Option<Item> {
+    let s = state().lock().unwrap();
+    if i >= 0 {
+        s.items.get(i as usize).cloned()
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------- thumbnails / preview
+fn safe_name(n: &str) -> String {
+    n.chars().map(|c| if c.is_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect()
+}
+
+fn thumb_cache_path(it: &Item) -> PathBuf {
+    paths().thumbs.join(format!("{}_{}.jpg", safe_name(&it.name), it.size))
+}
+
+fn vcache_path(it: &Item) -> PathBuf {
+    paths().vcache.join(format!("{}_{}", it.size, safe_name(&it.name)))
+}
+
+fn vcache_ready(it: &Item) -> Option<PathBuf> {
+    let p = vcache_path(it);
+    (file_size(&p) == Some(it.size)).then_some(p)
+}
+
+fn video_thumb_from_file(src: &Path, out: &Path) -> bool {
+    static FF: Mutex<()> = Mutex::new(());
+    let Some(ff) = ffmpeg() else { return false };
+    let _g = FF.lock().unwrap();
+    let run = |seek: bool| {
+        use std::ffi::OsStr;
+        let o = OsStr::new;
+        let mut args: Vec<&OsStr> = vec![o("-y"), o("-loglevel"), o("error")];
+        if seek {
+            args.extend([o("-ss"), o("1")]);
+        }
+        args.extend([o("-i"), src.as_os_str(), o("-frames:v"), o("1"), o("-vf"), o("scale=320:-2"), out.as_os_str()]);
+        sys::run_hidden(ff, &args);
+    };
+    run(true);
+    if file_size(out).unwrap_or(0) == 0 {
+        run(false);
+    }
+    file_size(out).unwrap_or(0) > 0
+}
+
+fn get_thumb(it: &Item) -> Option<Vec<u8>> {
+    let cp = thumb_cache_path(it);
+    if let Ok(d) = fs::read(&cp) {
+        return Some(d);
+    }
+    if it.kind == "image" {
+        let data = device()?.read_all(&it.oid, true).ok().filter(|d| !d.is_empty())?;
+        let _ = fs::write(&cp, &data);
+        return Some(data);
+    }
+    let local = copied_path(&serial(), it).or_else(|| vcache_ready(it))?;
+    if video_thumb_from_file(&local, &cp) {
+        return fs::read(&cp).ok();
+    }
+    None
+}
+
+fn vprep() -> &'static Mutex<HashMap<usize, Value>> {
+    static V: OnceLock<Mutex<HashMap<usize, Value>>> = OnceLock::new();
+    V.get_or_init(Default::default)
+}
+
+/// Make a local copy of a video so the browser can play/seek it (MTP streams can't seek).
+fn prepare_video(it: Item) -> Value {
+    let i = it.i;
+    {
+        let mut vp = vprep().lock().unwrap();
+        if copied_path(&serial(), &it).is_some() || vcache_ready(&it).is_some() {
+            let v = json!({"done": it.size, "total": it.size, "state": "ready"});
+            vp.insert(i, v.clone());
+            return v;
+        }
+        if let Some(v) = vp.get(&i) {
+            if v["state"] == "loading" {
+                return v.clone();
+            }
+        }
+        vp.insert(i, json!({"done": 0, "total": it.size, "state": "loading"}));
+    }
+    std::thread::spawn(move || {
+        wpd::com_init();
+        let r = (|| -> Result<(), String> {
+            // keep the cache under 3 GB
+            let mut files: Vec<(SystemTime, u64, PathBuf)> = fs::read_dir(&paths().vcache)
+                .map_err(|e| e.to_string())?
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.metadata().ok().map(|m| (m.modified().unwrap_or(UNIX_EPOCH), m.len(), e.path())))
+                .collect();
+            files.sort();
+            let mut total: u64 = files.iter().map(|f| f.1).sum();
+            for (_, len, p) in files {
+                if total + it.size <= 3 << 30 {
+                    break;
+                }
+                let _ = fs::remove_file(p);
+                total -= len;
+            }
+            let dev = device().ok_or("нет устройства")?;
+            let p = vcache_path(&it);
+            let part = p.with_extension("part");
+            let mut f = File::create(&part).map_err(|e| e.to_string())?;
+            let mut s = dev.open_stream(&it.oid, false)?;
+            let mut done = 0u64;
+            loop {
+                let ch = s.next_chunk()?;
+                if ch.is_empty() {
+                    break;
+                }
+                f.write_all(ch).map_err(|e| e.to_string())?;
+                done += ch.len() as u64;
+                if let Some(v) = vprep().lock().unwrap().get_mut(&i) {
+                    v["done"] = json!(done);
+                }
+            }
+            drop(f);
+            fs::rename(&part, &p).map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Some(v) = vprep().lock().unwrap().get_mut(&i) {
+            v["state"] = json!(match &r {
+                Ok(()) => "ready".to_string(),
+                Err(e) => format!("error: {e}"),
+            });
+        }
+        if r.is_ok() {
+            get_thumb(&it);
+        }
+    });
+    vprep().lock().unwrap().get(&i).cloned().unwrap_or(Value::Null)
+}
+
+// ---------------------------------------------------------------- transfer
+fn transfer() -> &'static Mutex<Value> {
+    static T: OnceLock<Mutex<Value>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(json!({"state": "idle"})))
+}
+static CANCEL: AtomicBool = AtomicBool::new(false);
+
+fn unique_target(t: PathBuf) -> PathBuf {
+    if !t.exists() {
+        return t;
+    }
+    let stem = t.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let ext = t.extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
+    let dir = t.parent().map(Path::to_path_buf).unwrap_or_default();
+    (1..).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).unwrap()
+}
+
+fn set_mtime(p: &Path, dt: &NaiveDateTime) {
+    if let Some(t) = Local.from_local_datetime(dt).earliest() {
+        if t.timestamp() > 0 {
+            if let Ok(f) = File::options().write(true).open(p) {
+                let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(t.timestamp() as u64));
+            }
+        }
+    }
+}
+
+fn start_transfer(ids: Vec<i64>, dest: String, layout: String) -> Result<(), String> {
+    let mut st = transfer().lock().unwrap();
+    if st["state"] == "running" {
+        return Err("Перенос уже идёт".into());
+    }
+    let (items, serial, gen) = {
+        let s = state().lock().unwrap();
+        let items: Vec<Item> =
+            ids.iter().filter_map(|&i| if i >= 0 { s.items.get(i as usize).cloned() } else { None }).collect();
+        (items, s.serial.clone(), s.gen)
+    };
+    let need: u64 = items.iter().filter(|it| copied_path(&serial, it).is_none()).map(|it| it.size).sum();
+    fs::create_dir_all(&dest).map_err(|e| format!("Не удалось создать папку: {e}"))?;
+    let free = sys::free_space(&dest);
+    if need > free {
+        return Err(format!("Не хватает места: нужно {:.2} ГБ, свободно {:.2} ГБ", need as f64 / 1e9, free as f64 / 1e9));
+    }
+    CANCEL.store(false, Ordering::SeqCst);
+    *st = json!({"state": "running", "total_files": items.len(), "done_files": 0, "copied": 0, "skipped": 0,
+                 "total_bytes": items.iter().map(|i| i.size).sum::<u64>(), "done_bytes": 0, "current": "",
+                 "cur_done": 0, "cur_total": 0, "errors": [], "started": now_f(), "dest": dest, "speed": 0});
+    drop(st);
+    std::thread::spawn(move || {
+        wpd::com_init();
+        run_transfer(items, PathBuf::from(dest), layout, serial, gen)
+    });
+    Ok(())
+}
+
+fn tset(f: impl FnOnce(&mut Value)) {
+    f(&mut transfer().lock().unwrap());
+}
+
+fn incr(v: &mut Value, k: &str, by: u64) {
+    v[k] = json!(v[k].as_u64().unwrap_or(0) + by);
+}
+
+fn mark_copied(serial: &str, gen: u64, it: &Item, path: &Path) {
+    {
+        let mut l = ledger().data.lock().unwrap();
+        let m = l.entry(serial.to_string()).or_insert(json!({}));
+        if let Some(m) = m.as_object_mut() {
+            m.insert(it.key(), json!(path.to_string_lossy()));
+        }
+    }
+    let mut s = state().lock().unwrap();
+    if s.gen == gen {
+        if let Some(x) = s.items.get_mut(it.i) {
+            x.copied = true;
+        }
+    }
+}
+
+fn copy_one(it: &Item, part: &Path, speed: &mut VecDeque<(Instant, usize)>) -> Result<u64, String> {
+    let dev = device().ok_or("телефон отключён")?;
+    let mut f = File::create(part).map_err(|e| e.to_string())?;
+    let mut s = dev.open_stream(&it.oid, false)?;
+    let mut got = 0u64;
+    loop {
+        let ch = s.next_chunk()?;
+        if ch.is_empty() {
+            break;
+        }
+        f.write_all(ch).map_err(|e| e.to_string())?;
+        got += ch.len() as u64;
+        let now = Instant::now();
+        speed.push_back((now, ch.len()));
+        while speed.front().is_some_and(|(t, _)| now.duration_since(*t).as_secs_f64() > 4.0) {
+            speed.pop_front();
+        }
+        let span = now.duration_since(speed.front().unwrap().0).as_secs_f64().max(0.5);
+        let sp = speed.iter().map(|x| x.1).sum::<usize>() as f64 / span;
+        tset(|v| {
+            v["cur_done"] = json!(got);
+            v["speed"] = json!(sp);
+        });
+        if CANCEL.load(Ordering::SeqCst) {
+            return Err("cancel".into());
+        }
+    }
+    f.sync_all().map_err(|e| e.to_string())?;
+    Ok(got)
+}
+
+fn run_transfer(items: Vec<Item>, dest: PathBuf, layout: String, serial: String, gen: u64) {
+    let mut speed = VecDeque::new();
+    let mut last_save = Instant::now();
+    let (mut ncopied, mut nskipped, mut nerr) = (0, 0, 0);
+    for it in &items {
+        if CANCEL.load(Ordering::SeqCst) {
+            break;
+        }
+        tset(|v| {
+            v["current"] = json!(it.name);
+            v["cur_done"] = json!(0);
+            v["cur_total"] = json!(it.size);
+        });
+        let mut target = dest.join(it.rel(&layout));
+        let existing = copied_path(&serial, it);
+        if existing.is_some() || file_size(&target) == Some(it.size) {
+            mark_copied(&serial, gen, it, existing.as_deref().unwrap_or(&target));
+            nskipped += 1;
+            tset(|v| {
+                incr(v, "skipped", 1);
+                incr(v, "done_files", 1);
+                incr(v, "done_bytes", it.size);
+            });
+            continue;
+        }
+        if let Some(dir) = target.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        target = unique_target(target);
+        let part = PathBuf::from(format!("{}.part", target.display()));
+        let mut ok = false;
+        for attempt in 0..3 {
+            if CANCEL.load(Ordering::SeqCst) {
+                break;
+            }
+            let r = copy_one(it, &part, &mut speed).and_then(|got| {
+                if got != it.size {
+                    return Err(format!("размер не совпал: {got} из {}", it.size));
+                }
+                fs::rename(&part, &target).map_err(|e| e.to_string())
+            });
+            match r {
+                Ok(()) => {
+                    set_mtime(&target, &it.date);
+                    ok = true;
+                    break;
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&part);
+                    if CANCEL.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if attempt == 2 {
+                        nerr += 1;
+                        log(&format!("transfer error {}: {e}", it.name));
+                        tset(|v| {
+                            if let Some(a) = v["errors"].as_array_mut() {
+                                a.push(json!({"name": it.name, "error": e}));
+                            }
+                        });
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1500));
+                    }
+                }
+            }
+        }
+        if CANCEL.load(Ordering::SeqCst) {
+            let _ = fs::remove_file(&part);
+            break;
+        }
+        tset(|v| {
+            incr(v, "done_files", 1);
+            incr(v, "done_bytes", it.size);
+            if ok {
+                incr(v, "copied", 1);
+            }
+        });
+        if ok {
+            ncopied += 1;
+            mark_copied(&serial, gen, it, &target);
+            if it.kind == "video" && !thumb_cache_path(it).exists() {
+                let it = it.clone();
+                std::thread::spawn(move || {
+                    get_thumb(&it);
+                });
+            }
+        }
+        if last_save.elapsed().as_secs() > 5 {
+            ledger().save();
+            last_save = Instant::now();
+        }
+    }
+    ledger().save();
+    let cancelled = CANCEL.load(Ordering::SeqCst);
+    tset(|v| {
+        v["state"] = json!(if cancelled { "cancelled" } else { "done" });
+        v["current"] = json!("");
+        v["finished"] = json!(now_f());
+    });
+    log(&format!("transfer finished: {ncopied} copied, {nskipped} skipped, {nerr} errors"));
+}
+
+// ---------------------------------------------------------------- Wi-Fi receive
+struct WifiSrv {
+    server: Arc<Server>,
+    token: String,
+}
+
+struct Wifi {
+    srv: Option<WifiSrv>,
+    received: Vec<Value>,
+    active: HashMap<u64, Value>,
+}
+
+fn wifi() -> &'static Mutex<Wifi> {
+    static W: OnceLock<Mutex<Wifi>> = OnceLock::new();
+    W.get_or_init(|| Mutex::new(Wifi { srv: None, received: vec![], active: HashMap::new() }))
+}
+
+fn wifi_start() -> Result<Value, String> {
+    let wport = port() + 1;
+    let token = {
+        let mut w = wifi().lock().unwrap();
+        if w.srv.is_none() {
+            let server = Arc::new(Server::http(("0.0.0.0", wport)).map_err(|e| e.to_string())?);
+            let token = sys::token();
+            let s2 = server.clone();
+            std::thread::spawn(move || {
+                for req in s2.incoming_requests() {
+                    std::thread::spawn(move || wifi_handle(req));
+                }
+            });
+            w.srv = Some(WifiSrv { server, token });
+        }
+        w.srv.as_ref().unwrap().token.clone()
+    };
+    let url = format!("http://{}:{wport}/w/{token}", sys::lan_ip());
+    let qr = qrcode::QrCode::with_error_correction_level(url.as_bytes(), qrcode::EcLevel::M)
+        .map(|c| {
+            let svg = c
+                .render::<qrcode::render::svg::Color>()
+                .module_dimensions(6, 6)
+                .dark_color(qrcode::render::svg::Color("#111"))
+                .light_color(qrcode::render::svg::Color("#fff"))
+                .build();
+            svg.find("<svg").map(|i| svg[i..].to_string()).unwrap_or(svg)
+        })
+        .unwrap_or_default();
+    Ok(json!({"on": true, "url": url, "qr": qr}))
+}
+
+fn wifi_stop() -> Value {
+    if let Some(s) = wifi().lock().unwrap().srv.take() {
+        s.server.unblock();
+        drop(s);
+        // tiny_http's accept thread only notices `unblock` on the next connection: poke it so the port is freed
+        let _ = std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port() + 1)),
+            Duration::from_millis(500),
+        );
+    }
+    json!({"on": false})
+}
+
+fn wifi_item(name: &str, size: u64, lm: &str) -> Item {
+    let date = media::date_from_name(name)
+        .or_else(|| lm.parse::<i64>().ok().and_then(|ms| Local.timestamp_millis_opt(ms).single()).map(|d| d.naive_local()))
+        .unwrap_or_else(|| Local::now().naive_local());
+    Item {
+        i: 0,
+        oid: String::new(),
+        name: name.into(),
+        size,
+        path: "WiFi".into(),
+        kind: "image",
+        source: String::new(),
+        date,
+        dsrc: "name",
+        copied: false,
+    }
+}
+
+fn wifi_handle(mut req: Request) {
+    let (path, q) = split_url(req.url());
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let token = wifi().lock().unwrap().srv.as_ref().map(|s| s.token.clone());
+    let ok = parts.len() >= 2 && parts[0] == "w" && token.is_some_and(|t| sys::ct_eq(parts[1], &t));
+    if !ok {
+        return respond(req, Response::from_string("Not found").with_status_code(404));
+    }
+    let base = |n: &str| Path::new(n).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let dest = setting("dest");
+    if req.method() == &tiny_http::Method::Get {
+        if parts.len() == 2 {
+            return respond(req, bytes_resp(WIFI_HTML.as_bytes().to_vec(), "text/html; charset=utf-8", false));
+        }
+        if parts[2] == "check" {
+            let name = base(q.get("name").map(String::as_str).unwrap_or(""));
+            let size: u64 = q.get("size").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let it = wifi_item(&name, size, q.get("lm").map(String::as_str).unwrap_or("0"));
+            let target = Path::new(&dest).join(it.rel(&layout()));
+            return respond(req, json_resp(&json!({"exists": file_size(&target) == Some(size)}), 200));
+        }
+        return respond(req, Response::from_string("Not found").with_status_code(404));
+    }
+    if parts.len() < 3 || parts[2] != "upload" || dest.is_empty() {
+        return respond(req, Response::from_string("Not found").with_status_code(404));
+    }
+    let mut name: String = base(q.get("name").map(String::as_str).unwrap_or("file")).trim().to_string();
+    name.retain(|c| !"<>:\"/\\|?*".contains(c));
+    if name.is_empty() {
+        name = "file".into();
+    }
+    let size = req.body_length().unwrap_or(0) as u64;
+    let it = wifi_item(&name, size, q.get("lm").map(String::as_str).unwrap_or("0"));
+    let target = Path::new(&dest).join(it.rel(&layout()));
+    if let Some(d) = target.parent() {
+        let _ = fs::create_dir_all(d);
+    }
+    if file_size(&target) == Some(size) {
+        let _ = std::io::copy(req.as_reader(), &mut std::io::sink());
+        return respond(req, json_resp(&json!({"ok": true, "skipped": true}), 200));
+    }
+    let target = unique_target(target);
+    let key = sys::rand_u64();
+    wifi().lock().unwrap().active.insert(key, json!({"name": name, "size": size, "done": 0}));
+    let part = PathBuf::from(format!("{}.part", target.display()));
+    let r = (|| -> Result<(), String> {
+        let mut f = File::create(&part).map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; 1 << 20];
+        let mut got = 0u64;
+        let rd = req.as_reader();
+        loop {
+            let n = rd.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            f.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            got += n as u64;
+            if let Some(a) = wifi().lock().unwrap().active.get_mut(&key) {
+                a["done"] = json!(got);
+            }
+        }
+        if got != size {
+            return Err("соединение прервалось".into());
+        }
+        drop(f);
+        fs::rename(&part, &target).map_err(|e| e.to_string())?;
+        set_mtime(&target, &it.date);
+        Ok(())
+    })();
+    let mut w = wifi().lock().unwrap();
+    w.active.remove(&key);
+    match r {
+        Ok(()) => {
+            w.received.push(json!({"name": name, "size": size, "path": target.to_string_lossy(), "t": now_f()}));
+            drop(w);
+            respond(req, json_resp(&json!({"ok": true}), 200))
+        }
+        Err(e) => {
+            drop(w);
+            let _ = fs::remove_file(&part);
+            respond(req, json_resp(&json!({"ok": false, "error": e}), 500))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- HTTP helpers
+type Resp = Response<Box<dyn Read + Send>>;
+
+fn hdr(k: &str, v: &str) -> Header {
+    Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap()
+}
+
+fn boxed<R: Read + Send + 'static>(r: Response<R>) -> Resp {
+    r.boxed()
+}
+
+fn respond<R: Read>(req: Request, r: Response<R>) {
+    let _ = req.respond(r);
+}
+
+fn json_resp(v: &Value, code: u16) -> Resp {
+    boxed(
+        Response::from_data(serde_json::to_vec(v).unwrap_or_default())
+            .with_status_code(code)
+            .with_header(hdr("Content-Type", "application/json; charset=utf-8"))
+            .with_header(hdr("Cache-Control", "no-store")),
+    )
+}
+
+fn bytes_resp(data: Vec<u8>, ctype: &str, cache: bool) -> Resp {
+    let mut r = Response::from_data(data).with_header(hdr("Content-Type", ctype));
+    if cache {
+        r = r.with_header(hdr("Cache-Control", "max-age=3600"));
+    } else {
+        r = r.with_header(hdr("Cache-Control", "no-cache"));
+    }
+    boxed(r)
+}
+
+fn err_resp(code: u16, msg: &str) -> Resp {
+    boxed(Response::from_string(msg).with_status_code(code))
+}
+
+fn file_resp(path: &Path, ctype: &str, range: Option<&str>) -> Resp {
+    let Ok(mut f) = File::open(path) else { return err_resp(404, "not found") };
+    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut start = 0u64;
+    let mut end = size.saturating_sub(1);
+    let mut partial = false;
+    if let Some(r) = range.and_then(|r| r.strip_prefix("bytes=")) {
+        let r = r.split(',').next().unwrap_or("");
+        if let Some((a, b)) = r.split_once('-') {
+            if a.is_empty() {
+                start = size.saturating_sub(b.parse().unwrap_or(0));
+            } else {
+                start = a.parse().unwrap_or(0);
+                if !b.is_empty() {
+                    end = b.parse().unwrap_or(end);
+                }
+            }
+            end = end.min(size.saturating_sub(1));
+            partial = true;
+        }
+    }
+    let len = if size == 0 || start > end { 0 } else { end - start + 1 };
+    let _ = f.seek(SeekFrom::Start(start));
+    let mut headers = vec![hdr("Content-Type", ctype), hdr("Accept-Ranges", "bytes")];
+    if partial {
+        headers.push(hdr("Content-Range", &format!("bytes {start}-{end}/{size}")));
+    }
+    let rd: Box<dyn Read + Send> = Box::new(f.take(len));
+    Response::new(StatusCode(if partial { 206 } else { 200 }), headers, rd, Some(len as usize), None)
+}
+
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                let hex = |c: u8| (c as char).to_digit(16);
+                match (hex(b[i + 1]), hex(b[i + 2])) {
+                    (Some(h), Some(l)) => {
+                        out.push((h * 16 + l) as u8);
+                        i += 2;
+                    }
+                    _ => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn split_url(url: &str) -> (String, HashMap<String, String>) {
+    let (p, q) = url.split_once('?').unwrap_or((url, ""));
+    let mut m = HashMap::new();
+    for kv in q.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        m.entry(url_decode(k)).or_insert_with(|| url_decode(v));
+    }
+    (url_decode(p), m)
+}
+
+fn mime_of(name: &str) -> &'static str {
+    let ext = name.rsplit_once('.').map(|x| x.1.to_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "bmp" => "image/bmp",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "3gp" => "video/3gpp",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        _ => "application/octet-stream",
+    }
+}
+
+// ---------------------------------------------------------------- API
+static LAST_UI: AtomicU64 = AtomicU64::new(0);
+
+fn now_s() -> u64 {
+    now_f() as u64
+}
+
+fn handle(mut req: Request) {
+    wpd::com_init();
+    let (path, q) = split_url(req.url());
+    let is_get = req.method() == &tiny_http::Method::Get;
+    let resp = if is_get {
+        LAST_UI.store(now_s(), Ordering::Relaxed);
+        let range = req.headers().iter().find(|h| h.field.equiv("Range")).map(|h| h.value.as_str().to_string());
+        handle_get(&path, &q, range.as_deref())
+    } else {
+        let mut body = String::new();
+        let _ = req.as_reader().read_to_string(&mut body);
+        let body: Value = serde_json::from_str(&body).unwrap_or(json!({}));
+        handle_post(&path, &body)
+    };
+    let r = resp.unwrap_or_else(|e| json_resp(&json!({"error": e}), 500));
+    respond(req, r);
+}
+
+fn qi(q: &HashMap<String, String>, k: &str, d: i64) -> i64 {
+    q.get(k).and_then(|s| s.parse().ok()).unwrap_or(d)
+}
+
+fn handle_get(path: &str, q: &HashMap<String, String>, range: Option<&str>) -> Result<Resp, String> {
+    Ok(match path {
+        "/" | "/static/index.html" => bytes_resp(INDEX_HTML.into(), "text/html; charset=utf-8", false),
+        "/static/app.js" => bytes_resp(APP_JS.into(), "application/javascript; charset=utf-8", false),
+        "/static/style.css" => bytes_resp(STYLE_CSS.into(), "text/css; charset=utf-8", false),
+        "/static/wifi.html" => bytes_resp(WIFI_HTML.into(), "text/html; charset=utf-8", false),
+        "/api/devices" => {
+            let devs: Vec<Value> =
+                wpd::list_devices()?.into_iter().map(|(p, n)| json!({"pnp": p, "name": n})).collect();
+            let s = state().lock().unwrap();
+            json_resp(&json!({"devices": devs, "connected": s.device.as_ref().map(|d| d.pnp_id.clone()),
+                              "name": s.device_name}), 200)
+        }
+        "/api/state" => {
+            let since = qi(q, "since", 0).max(0) as usize;
+            let v = {
+                let s = state().lock().unwrap();
+                let items: Vec<Value> = s.items.iter().skip(since).map(Item::public).collect();
+                json!({"scan": s.scan, "since": since, "total": s.items.len(), "items": items, "gen": s.gen,
+                       "device": s.device_name})
+            };
+            let mut v = v;
+            v["settings"] = Value::Object(settings().data.lock().unwrap().clone());
+            v["ffmpeg"] = json!(ffmpeg().is_some());
+            json_resp(&v, 200)
+        }
+        "/api/copied" => {
+            let s = state().lock().unwrap();
+            let c: Vec<usize> = s.items.iter().filter(|i| i.copied).map(|i| i.i).collect();
+            json_resp(&json!({"copied": c}), 200)
+        }
+        "/api/thumb" => match get_item(qi(q, "i", -1)).and_then(|it| get_thumb(&it)) {
+            Some(d) => bytes_resp(d, "image/jpeg", true),
+            None => boxed(Response::empty(204)),
+        },
+        "/api/view" => {
+            let Some(it) = get_item(qi(q, "i", -1)) else { return Ok(err_resp(404, "not found")) };
+            let local = copied_path(&serial(), &it).or_else(|| if it.kind == "video" { vcache_ready(&it) } else { None });
+            if let Some(p) = local {
+                file_resp(&p, mime_of(&it.name), range)
+            } else if it.kind == "video" {
+                err_resp(409, "prepare first")
+            } else {
+                let data = device().ok_or("нет устройства")?.read_all(&it.oid, false)?;
+                bytes_resp(data, mime_of(&it.name), true)
+            }
+        }
+        "/api/video_prep" => {
+            let Some(it) = get_item(qi(q, "i", -1)) else { return Ok(err_resp(404, "not found")) };
+            json_resp(&prepare_video(it), 200)
+        }
+        "/api/transfer" => json_resp(&transfer().lock().unwrap(), 200),
+        "/api/drives" => json_resp(&json!({"drives": sys::list_drives()}), 200),
+        "/api/wifi" => {
+            let w = wifi().lock().unwrap();
+            let n = w.received.len();
+            json_resp(&json!({"on": w.srv.is_some(), "received": &w.received[n.saturating_sub(200)..],
+                              "active": w.active.values().collect::<Vec<_>>()}), 200)
+        }
+        _ => err_resp(404, "not found"),
+    })
+}
+
+fn handle_post(path: &str, body: &Value) -> Result<Resp, String> {
+    let s = |k: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    Ok(match path {
+        "/api/connect" => {
+            let pnp = s("pnp");
+            let name = wpd::list_devices()?.into_iter().find(|d| d.0 == pnp).map(|d| d.1).unwrap_or_default();
+            connect(&pnp, &name)?;
+            json_resp(&json!({"ok": true}), 200)
+        }
+        "/api/rescan" => {
+            {
+                let mut st = state().lock().unwrap();
+                st.items.clear();
+                st.gen += 1;
+            }
+            start_scan();
+            json_resp(&json!({"ok": true}), 200)
+        }
+        "/api/settings" => {
+            {
+                let mut d = settings().data.lock().unwrap();
+                for k in ["dest", "layout", "thumb", "theme"] {
+                    if let Some(v) = body.get(k) {
+                        d.insert(k.into(), v.clone());
+                    }
+                }
+            }
+            settings().save();
+            refresh_copied();
+            json_resp(&Value::Object(settings().data.lock().unwrap().clone()), 200)
+        }
+        "/api/pickfolder" => {
+            if let Some(p) = sys::pick_folder(&setting("dest")) {
+                settings().data.lock().unwrap().insert("dest".into(), json!(p));
+                settings().save();
+                refresh_copied();
+            }
+            json_resp(&json!({"dest": setting("dest")}), 200)
+        }
+        "/api/transfer" => {
+            let mut dest = s("dest");
+            if dest.is_empty() {
+                dest = setting("dest");
+            }
+            if dest.is_empty() {
+                return Ok(json_resp(&json!({"error": "Сначала выберите папку назначения"}), 400));
+            }
+            let mut lay = s("layout");
+            if lay.is_empty() {
+                lay = layout();
+            }
+            let ids: Vec<i64> = body["ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_i64()).collect()).unwrap_or_default();
+            match start_transfer(ids, dest, lay) {
+                Ok(()) => json_resp(&json!({"ok": true}), 200),
+                Err(e) => json_resp(&json!({"error": e}), 500),
+            }
+        }
+        "/api/transfer/cancel" => {
+            CANCEL.store(true, Ordering::SeqCst);
+            json_resp(&json!({"ok": true}), 200)
+        }
+        "/api/open" => {
+            if let Some(i) = body.get("i").and_then(|v| v.as_i64()) {
+                if let Some(cp) = get_item(i).and_then(|it| copied_path(&serial(), &it)) {
+                    sys::explorer_select(&cp);
+                    return Ok(json_resp(&json!({"ok": true}), 200));
+                }
+            }
+            let mut t = s("path");
+            if t.is_empty() {
+                t = setting("dest");
+            }
+            if !t.is_empty() && Path::new(&t).is_dir() {
+                sys::explorer_open(Path::new(&t));
+            }
+            json_resp(&json!({"ok": true}), 200)
+        }
+        "/api/wifi/start" => {
+            if setting("dest").is_empty() {
+                return Ok(json_resp(&json!({"error": "Сначала выберите папку назначения"}), 400));
+            }
+            json_resp(&wifi_start()?, 200)
+        }
+        "/api/wifi/stop" => json_resp(&wifi_stop(), 200),
+        _ => err_resp(404, "not found"),
+    })
+}
+
+// ---------------------------------------------------------------- main
+fn auto_connect() {
+    wpd::com_init();
+    let Ok(devs) = wpd::list_devices() else { return };
+    if let Some((pnp, name)) = devs.into_iter().find(|(p, _)| p.to_lowercase().contains("usb")) {
+        match connect(&pnp, &name) {
+            Ok(()) => log(&format!("connected {name}")),
+            Err(e) => log(&format!("connect failed {name}: {e}")),
+        }
+    }
+}
+
+fn watchdog() {
+    loop {
+        std::thread::sleep(Duration::from_secs(10));
+        let busy = transfer().lock().unwrap()["state"] == "running" || wifi().lock().unwrap().srv.is_some();
+        if busy {
+            LAST_UI.store(now_s(), Ordering::Relaxed);
+        } else if now_s().saturating_sub(LAST_UI.load(Ordering::Relaxed)) > 60 {
+            log("UI closed, exiting");
+            std::process::exit(0);
+        }
+    }
+}
+
+fn main() {
+    wpd::com_init();
+    let url = format!("http://127.0.0.1:{}/", port());
+    let server = match Server::http(("127.0.0.1", port())) {
+        Ok(s) => s,
+        Err(_) => {
+            sys::open_ui(&url, &paths().data); // already running: just show the window
+            return;
+        }
+    };
+    log(&format!("PhoneGallery (Rust) on {url}, ffmpeg: {:?}", ffmpeg()));
+    LAST_UI.store(now_s(), Ordering::Relaxed);
+    std::thread::spawn(auto_connect);
+    if !std::env::args().any(|a| a == "--no-browser") {
+        sys::open_ui(&url, &paths().data);
+        std::thread::spawn(watchdog);
+    }
+    for req in server.incoming_requests() {
+        std::thread::spawn(move || handle(req));
+    }
+}

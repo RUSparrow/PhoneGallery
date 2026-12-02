@@ -1,0 +1,167 @@
+//! Windows helpers: drives, folder picker, Explorer, Edge window, ffmpeg, randomness.
+
+use std::ffi::OsStr;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{json, Value};
+use windows::core::HSTRING;
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+    SIGDN_FILESYSPATH,
+};
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub fn find_ffmpeg() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("PATH") {
+        for d in std::env::split_paths(&p) {
+            let c = d.join("ffmpeg.exe");
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+    if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+        let pk = PathBuf::from(la).join("Microsoft").join("WinGet").join("Packages");
+        for e in std::fs::read_dir(pk).into_iter().flatten().flatten() {
+            if !e.file_name().to_string_lossy().to_lowercase().contains("ffmpeg") {
+                continue;
+            }
+            for sub in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+                let c = sub.path().join("bin").join("ffmpeg.exe");
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
+    }
+    [r"C:\ffmpeg\bin\ffmpeg.exe", r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+pub fn run_hidden(exe: &Path, args: &[&OsStr]) {
+    let _ = Command::new(exe).args(args).creation_flags(CREATE_NO_WINDOW).status();
+}
+
+pub fn free_space(dir: &str) -> u64 {
+    let mut free = 0u64;
+    unsafe {
+        let _ = GetDiskFreeSpaceExW(&HSTRING::from(dir), Some(&mut free), None, None);
+    }
+    free
+}
+
+pub fn list_drives() -> Vec<Value> {
+    let mut out = vec![];
+    let mask = unsafe { GetLogicalDrives() };
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        let root = format!("{letter}:\\");
+        let h = HSTRING::from(root.as_str());
+        let (mut free, mut total) = (0u64, 0u64);
+        if unsafe { GetDiskFreeSpaceExW(&h, Some(&mut free), Some(&mut total), None) }.is_err() {
+            continue;
+        }
+        let mut label = [0u16; 261];
+        unsafe {
+            let _ = GetVolumeInformationW(&h, Some(&mut label), None, None, None, None);
+        }
+        let label = String::from_utf16_lossy(&label[..label.iter().position(|&c| c == 0).unwrap_or(0)]);
+        let dtype = unsafe { GetDriveTypeW(&h) };
+        out.push(json!({"root": root, "label": label, "free": free, "total": total,
+                        "removable": dtype == 2 || (dtype == 3 && letter != 'C')}));
+    }
+    out
+}
+
+/// Native "choose folder" dialog, shown on its own STA thread above the app window.
+pub fn pick_folder(initial: &str) -> Option<String> {
+    let initial = initial.to_string();
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let _ = dlg.SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+        let _ = dlg.SetTitle(&HSTRING::from("Куда сохранять фото и видео"));
+        if !initial.is_empty() && Path::new(&initial).is_dir() {
+            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(initial.as_str()), None) {
+                let _ = dlg.SetFolder(&item);
+            }
+        }
+        dlg.Show(GetForegroundWindow()).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s
+    })
+    .join()
+    .ok()
+    .flatten()
+}
+
+pub fn explorer_select(p: &Path) {
+    let _ = Command::new("explorer").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
+}
+
+pub fn explorer_open(p: &Path) {
+    let _ = Command::new("explorer").arg(p).spawn();
+}
+
+pub fn open_ui(url: &str, data_dir: &Path) {
+    let bases = ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"];
+    let edge = bases
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(|b| PathBuf::from(b).join(r"Microsoft\Edge\Application\msedge.exe"))
+        .find(|p| p.is_file());
+    match edge {
+        Some(e) => {
+            let _ = Command::new(e)
+                .arg(format!("--app={url}"))
+                .arg(format!("--user-data-dir={}", data_dir.join("edge-profile").display()))
+                .args(["--window-size=1400,900", "--no-first-run", "--no-default-browser-check"])
+                .spawn();
+        }
+        None => {
+            let _ = Command::new("explorer").arg(url).spawn();
+        }
+    }
+}
+
+pub fn lan_ip() -> String {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.connect("10.255.255.255:1")?; // no packet is sent; picks the outward interface
+            s.local_addr()
+        })
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|_| "127.0.0.1".into())
+}
+
+pub fn rand_u64() -> u64 {
+    let mut b = [0u8; 8];
+    let _ = getrandom::getrandom(&mut b);
+    u64::from_le_bytes(b)
+}
+
+/// 8-char URL-safe random token (48 bits).
+pub fn token() -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut b = [0u8; 8];
+    let _ = getrandom::getrandom(&mut b);
+    b.iter().map(|x| A[(x & 63) as usize] as char).collect()
+}
+
+pub fn ct_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}

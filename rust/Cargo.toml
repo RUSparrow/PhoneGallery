@@ -1,0 +1,40 @@
+[package]
+name = "phonegallery"
+version = "0.2.0"
+edition = "2021"
+description = "Browse a phone's photos/videos like a gallery and copy them to a disk (Rust build)"
+
+[[bin]]
+name = "PhoneGallery"
+path = "src/main.rs"
+
+[dependencies]
+tiny_http = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+getrandom = "0.2"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Foundation",
+    "Win32_Devices_PortableDevices",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

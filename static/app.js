@@ -476,7 +476,7 @@ $("#wifiBtn").onclick = async () => {
         <li>Наведите камеру телефона на QR-код или откройте в браузере телефона:<div class="url" style="margin:6px 0">${w.url}</div></li>
         <li>Нажмите «Выбрать фото и видео» и отметьте нужное в галерее телефона.</li>
       </ol>
-      <div class="muted" style="font-size:12px;margin-top:8px">Файлы сохраняются в <b>${st.settings.dest}</b> по датам. Не блокируйте экран телефона во время отправки. Если Windows спросит про доступ к сети для Python — разрешите для частных сетей.</div>
+      <div class="muted" style="font-size:12px;margin-top:8px">Файлы сохраняются в <b>${st.settings.dest}</b> по датам. Не блокируйте экран телефона во время отправки. Если Windows спросит про доступ к сети для PhoneGallery — разрешите для частных сетей.</div>
     </div></div>
     <div id="wifiRecv" class="recv muted">Ожидаю файлы…</div>
     <div class="row"><button class="ghost" id="wifiStop">Выключить приём</button><button class="primary" id="wifiClose">Свернуть</button></div>`);
