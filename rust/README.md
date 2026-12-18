@@ -20,7 +20,7 @@ cd rust
 cargo build --release
 ```
 
-Готовый файл появится в `target\release\PhoneGallery.exe`. Если папка проекта лежит по очень длинному пути, линковщик может выдать ошибку `LNK1104`. Тогда соберите в папку с коротким путём:
+Готовый файл появится в `target\release\PhoneGallery.exe`. Иконка из `../assets/PhoneGallery.ico` и сведения о версии встраиваются в exe при сборке (`build.rs`, крейт `winresource`; нужен `rc.exe` из Windows SDK, он ставится вместе с Visual Studio Build Tools). Если папка проекта лежит по очень длинному пути, линковщик может выдать ошибку `LNK1104`. Тогда соберите в папку с коротким путём:
 
 ```
 set CARGO_TARGET_DIR=C:\Temp\pg-target
@@ -32,4 +32,5 @@ cargo build --release
 - `src/wpd.rs` — доступ к телефону через Windows Portable Devices (COM, крейт `windows`).
 - `src/media.rs` — разбор дат из имён файлов, источник, шаблоны путей.
 - `src/sys.rs` — диски, окно выбора папки, Проводник, окно Edge, ffmpeg.
+- `build.rs` — встраивает иконку и версию в exe.
 - `src/main.rs` — HTTP-сервер (`tiny_http`) с тем же API, что у Python-версии, сканирование, перенос, приём по Wi-Fi.
