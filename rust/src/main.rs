@@ -66,13 +66,26 @@ struct JsonFile {
     data: Mutex<Map<String, Value>>,
 }
 
+/// Parse settings.json / ledger.json. Notepad and PowerShell write UTF-8 with a BOM, which serde_json rejects.
+fn parse_json_object(txt: &str) -> Option<Map<String, Value>> {
+    serde_json::from_str::<Value>(txt.trim_start_matches('\u{feff}')).ok()?.as_object().cloned()
+}
+
 impl JsonFile {
     fn load(path: PathBuf) -> JsonFile {
-        let data = fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
+        let data = match fs::read(&path) {
+            Err(_) => Map::new(), // no file yet
+            Ok(bytes) => match String::from_utf8(bytes).ok().as_deref().and_then(parse_json_object) {
+                Some(m) => m,
+                None => {
+                    // Keep a copy: the next save() would otherwise overwrite the user's data with an empty object.
+                    let bad = path.with_extension("json.bad");
+                    let _ = fs::copy(&path, &bad);
+                    log(&format!("cannot read {}, saved a copy as {}", path.display(), bad.display()));
+                    Map::new()
+                }
+            },
+        };
         JsonFile { path, data: Mutex::new(data) }
     }
     fn save(&self) {
@@ -198,10 +211,14 @@ const PRIORITY: &[&str] = &["dcim", "pictures", "movies", "download", "documents
 fn start_scan() {
     let (gen, dev) = {
         let mut s = state().lock().unwrap();
+        let Some(dev) = s.device.clone() else {
+            // Nothing to scan: never leave the UI showing "scanning" forever.
+            s.scan = json!({"state": "idle", "folders": 0, "current": "", "error": null, "started": 0});
+            return;
+        };
         s.scan = json!({"state": "scanning", "folders": 0, "current": "", "error": null, "started": now_f()});
-        (s.gen, s.device.clone())
+        (s.gen, dev)
     };
-    let Some(dev) = dev else { return };
     std::thread::spawn(move || {
         wpd::com_init();
         let t0 = Instant::now();
@@ -514,7 +531,8 @@ fn start_transfer(ids: Vec<i64>, dest: String, layout: String) -> Result<(), Str
     fs::create_dir_all(&dest).map_err(|e| format!("Не удалось создать папку: {e}"))?;
     let free = sys::free_space(&dest);
     if need > free {
-        return Err(format!("Не хватает места: нужно {:.2} ГБ, свободно {:.2} ГБ", need as f64 / 1e9, free as f64 / 1e9));
+        let gb = |b: u64| format!("{:.2}", b as f64 / 1e9).replace('.', ",");
+        return Err(format!("Не хватает места: нужно {} ГБ, свободно {} ГБ", gb(need), gb(free)));
     }
     CANCEL.store(false, Ordering::SeqCst);
     *st = json!({"state": "running", "total_files": items.len(), "done_files": 0, "copied": 0, "skipped": 0,
@@ -747,19 +765,31 @@ fn wifi_stop() -> Value {
     json!({"on": false})
 }
 
+/// Date of a file sent over Wi-Fi: from its name, else the phone's lastModified (ms), else now.
+/// A missing or zero `lm` must not put the file into 1970\1970-01.
+fn wifi_date(name: &str, lm: &str) -> NaiveDateTime {
+    media::date_from_name(name)
+        .or_else(|| {
+            lm.trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|&ms| ms > 0)
+                .and_then(|ms| Local.timestamp_millis_opt(ms).single())
+                .map(|d| d.naive_local())
+        })
+        .unwrap_or_else(|| Local::now().naive_local())
+}
+
 fn wifi_item(name: &str, size: u64, lm: &str) -> Item {
-    let date = media::date_from_name(name)
-        .or_else(|| lm.parse::<i64>().ok().and_then(|ms| Local.timestamp_millis_opt(ms).single()).map(|d| d.naive_local()))
-        .unwrap_or_else(|| Local::now().naive_local());
     Item {
         i: 0,
         oid: String::new(),
         name: name.into(),
         size,
         path: "WiFi".into(),
-        kind: "image",
+        kind: media::kind_of(name, false, false).unwrap_or("image"),
         source: String::new(),
-        date,
+        date: wifi_date(name, lm),
         dsrc: "name",
         copied: false,
     }
@@ -782,7 +812,7 @@ fn wifi_handle(mut req: Request) {
         if parts[2] == "check" {
             let name = base(q.get("name").map(String::as_str).unwrap_or(""));
             let size: u64 = q.get("size").and_then(|s| s.parse().ok()).unwrap_or(0);
-            let it = wifi_item(&name, size, q.get("lm").map(String::as_str).unwrap_or("0"));
+            let it = wifi_item(&name, size, q.get("lm").map(String::as_str).unwrap_or(""));
             let target = Path::new(&dest).join(it.rel(&layout()));
             return respond(req, json_resp(&json!({"exists": file_size(&target) == Some(size)}), 200));
         }
@@ -797,7 +827,7 @@ fn wifi_handle(mut req: Request) {
         name = "file".into();
     }
     let size = req.body_length().unwrap_or(0) as u64;
-    let it = wifi_item(&name, size, q.get("lm").map(String::as_str).unwrap_or("0"));
+    let it = wifi_item(&name, size, q.get("lm").map(String::as_str).unwrap_or(""));
     let target = Path::new(&dest).join(it.rel(&layout()));
     if let Some(d) = target.parent() {
         let _ = fs::create_dir_all(d);
@@ -838,7 +868,7 @@ fn wifi_handle(mut req: Request) {
     w.active.remove(&key);
     match r {
         Ok(()) => {
-            w.received.push(json!({"name": name, "size": size, "path": target.to_string_lossy(), "t": now_f()}));
+            w.received.push(json!({"name": name, "size": size, "kind": it.kind, "path": target.to_string_lossy(), "t": now_f()}));
             drop(w);
             respond(req, json_resp(&json!({"ok": true}), 200))
         }
@@ -1065,6 +1095,20 @@ fn handle_get(path: &str, q: &HashMap<String, String>, range: Option<&str>) -> R
     })
 }
 
+/// Refuse a transfer whose ids are not (all) in the current list instead of silently copying nothing.
+fn bad_ids_error(requested: usize, valid: usize) -> Option<String> {
+    if requested == 0 {
+        Some("Ничего не выбрано".into())
+    } else if valid < requested {
+        Some(format!(
+            "Не найдено файлов: {} из {requested}. Список на телефоне изменился, обновите его (⟳) и выберите заново.",
+            requested - valid
+        ))
+    } else {
+        None
+    }
+}
+
 fn handle_post(path: &str, body: &Value) -> Result<Resp, String> {
     let s = |k: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     Ok(match path {
@@ -1075,6 +1119,9 @@ fn handle_post(path: &str, body: &Value) -> Result<Resp, String> {
             json_resp(&json!({"ok": true}), 200)
         }
         "/api/rescan" => {
+            if device().is_none() {
+                return Ok(json_resp(&json!({"error": "Телефон не подключён"}), 400));
+            }
             {
                 let mut st = state().lock().unwrap();
                 st.items.clear();
@@ -1116,7 +1163,12 @@ fn handle_post(path: &str, body: &Value) -> Result<Resp, String> {
             if lay.is_empty() {
                 lay = layout();
             }
-            let ids: Vec<i64> = body["ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_i64()).collect()).unwrap_or_default();
+            let raw = body["ids"].as_array().cloned().unwrap_or_default();
+            let total = state().lock().unwrap().items.len() as i64;
+            let ids: Vec<i64> = raw.iter().filter_map(Value::as_i64).filter(|i| (0..total).contains(i)).collect();
+            if let Some(msg) = bad_ids_error(raw.len(), ids.len()) {
+                return Ok(json_resp(&json!({"error": msg}), 400));
+            }
             match start_transfer(ids, dest, lay) {
                 Ok(()) => json_resp(&json!({"ok": true}), 200),
                 Err(e) => json_resp(&json!({"error": e}), 500),
@@ -1154,14 +1206,51 @@ fn handle_post(path: &str, body: &Value) -> Result<Resp, String> {
 }
 
 // ---------------------------------------------------------------- main
-fn auto_connect() {
+/// What the device watcher should connect to, given the devices Windows sees now.
+/// `cur` is the connected device's PnP id, `gone` whether it has been missing since the last connect.
+fn watch_pick(devs: &[(String, String)], cur: Option<&str>, gone: &mut bool) -> Option<(String, String)> {
+    let usb = || devs.iter().find(|(p, _)| p.to_lowercase().contains("usb")).cloned();
+    match cur {
+        None => usb(),
+        Some(c) => match devs.iter().find(|(p, _)| p == c) {
+            // unplugged and plugged back in: the old WPD handle is dead, open it again
+            Some(d) if *gone => Some(d.clone()),
+            Some(_) => None,
+            None => {
+                *gone = true;
+                usb() // another phone plugged in instead
+            }
+        },
+    }
+}
+
+/// Connects a phone plugged in after start (not only at start) and reopens one that was replugged.
+fn device_watch() {
     wpd::com_init();
-    let Ok(devs) = wpd::list_devices() else { return };
-    if let Some((pnp, name)) = devs.into_iter().find(|(p, _)| p.to_lowercase().contains("usb")) {
-        match connect(&pnp, &name) {
-            Ok(()) => log(&format!("connected {name}")),
-            Err(e) => log(&format!("connect failed {name}: {e}")),
+    let mut gone = false;
+    let mut failed: Option<(String, Instant)> = None;
+    loop {
+        if let Ok(devs) = wpd::list_devices() {
+            let cur = state().lock().unwrap().device.as_ref().map(|d| d.pnp_id.clone());
+            let busy = transfer().lock().unwrap()["state"] == "running";
+            let pick = if busy { None } else { watch_pick(&devs, cur.as_deref(), &mut gone) };
+            // a phone that refused to open (locked, still asking about USB mode) is retried every 15 s, not every tick
+            let retry_later = |p: &str| failed.as_ref().is_some_and(|(f, t)| f == p && t.elapsed() < Duration::from_secs(15));
+            if let Some((pnp, name)) = pick.filter(|(p, _)| !retry_later(p)) {
+                match connect(&pnp, &name) {
+                    Ok(()) => {
+                        log(&format!("connected {name}"));
+                        gone = false;
+                        failed = None;
+                    }
+                    Err(e) => {
+                        log(&format!("connect failed {name}: {e}"));
+                        failed = Some((pnp, Instant::now()));
+                    }
+                }
+            }
         }
+        std::thread::sleep(Duration::from_secs(3));
     }
 }
 
@@ -1190,12 +1279,66 @@ fn main() {
     };
     log(&format!("PhoneGallery (Rust) on {url}, ffmpeg: {:?}", ffmpeg()));
     LAST_UI.store(now_s(), Ordering::Relaxed);
-    std::thread::spawn(auto_connect);
+    std::thread::spawn(device_watch);
     if !std::env::args().any(|a| a == "--no-browser") {
         sys::open_ui(&url, &paths().data);
         std::thread::spawn(watchdog);
     }
     for req in server.incoming_requests() {
         std::thread::spawn(move || handle(req));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_with_bom() {
+        let m = parse_json_object("\u{feff}{\"dest\": \"D:\\\\Фото\", \"layout\": \"day\"}").unwrap();
+        assert_eq!(m["dest"], "D:\\Фото");
+        assert_eq!(m["layout"], "day");
+        assert!(parse_json_object("{}").unwrap().is_empty());
+        assert!(parse_json_object("[1]").is_none());
+        assert!(parse_json_object("").is_none());
+    }
+
+    #[test]
+    fn wifi_dates() {
+        let now = Local::now().naive_local();
+        for lm in ["", "0", "-5", "abc"] {
+            let d = wifi_date("a.jpg", lm);
+            assert!((d - now).num_seconds().abs() < 5, "lm={lm:?} gave {d}");
+        }
+        let d = wifi_date("a.jpg", "1700000000000");
+        assert_eq!(d, Local.timestamp_millis_opt(1_700_000_000_000).unwrap().naive_local());
+        assert_eq!(wifi_date("IMG_20231005_123456.jpg", "0").format("%Y-%m-%d %H:%M:%S").to_string(), "2023-10-05 12:34:56");
+        assert_eq!(wifi_item("VID_20231005_123456.mp4", 1, "").kind, "video");
+        assert_eq!(wifi_item("a.jpg", 1, "").kind, "image");
+        assert_eq!(wifi_item("a.bin", 1, "").kind, "image");
+    }
+
+    #[test]
+    fn transfer_ids() {
+        assert!(bad_ids_error(0, 0).is_some());
+        assert!(bad_ids_error(3, 2).unwrap().contains("1 из 3"));
+        assert!(bad_ids_error(3, 3).is_none());
+    }
+
+    #[test]
+    fn watcher() {
+        let usb = ("\\\\?\\usb#vid_2a70&pid_f003#abc#{6ac27878}".to_string(), "OnePlus 8T".to_string());
+        let other = ("\\\\?\\swd#wpdbusenum#e".to_string(), "Photos".to_string());
+        let mut gone = false;
+        // nothing connected, phone plugged in later
+        assert_eq!(watch_pick(&[other.clone()], None, &mut gone), None);
+        assert_eq!(watch_pick(&[other.clone(), usb.clone()], None, &mut gone), Some(usb.clone()));
+        // connected and present: leave it alone (also a device the user picked by hand)
+        assert_eq!(watch_pick(&[other.clone(), usb.clone()], Some(&other.0), &mut gone), None);
+        assert!(!gone);
+        // unplugged, then plugged back in: reopen
+        assert_eq!(watch_pick(&[other.clone()], Some(&usb.0), &mut gone), None);
+        assert!(gone);
+        assert_eq!(watch_pick(&[other.clone(), usb.clone()], Some(&usb.0), &mut gone), Some(usb.clone()));
     }
 }

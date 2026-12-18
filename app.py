@@ -83,9 +83,20 @@ class JsonFile:
         self.path = path
         self.lock = threading.Lock()
         try:
-            with open(path, encoding="utf-8") as f:
+            # utf-8-sig: Notepad and PowerShell write UTF-8 with a BOM
+            with open(path, encoding="utf-8-sig") as f:
                 self.data = json.load(f)
-        except Exception:
+            if not isinstance(self.data, dict):
+                raise ValueError("not a JSON object")
+        except FileNotFoundError:
+            self.data = default
+        except Exception as e:
+            # Keep a copy: the next save() would otherwise overwrite the user's data with an empty object.
+            try:
+                shutil.copyfile(path, path + ".bad")
+            except OSError:
+                pass
+            log(f"cannot read {path} ({e}), saved a copy as {path}.bad")
             self.data = default
 
     def save(self):
@@ -144,6 +155,10 @@ PRIORITY = ["DCIM", "Pictures", "Movies", "Download", "Documents", "Telegram", "
 
 def start_scan():
     gen = S.scan_gen
+    if S.device is None:
+        # Nothing to scan: never leave the UI showing "scanning" forever.
+        S.scan.update(state="idle", folders=0, current="", error=None, started=0)
+        return
     S.scan.update(state="scanning", folders=0, current="", error=None, started=time.time())
     threading.Thread(target=_scan, args=(gen,), daemon=True).start()
 
@@ -354,7 +369,8 @@ def start_transfer(ids, dest, layout):
         os.makedirs(dest, exist_ok=True)
         free = shutil.disk_usage(dest).free
         if need > free:
-            raise RuntimeError(f"Не хватает места: нужно {need / 1e9:.2f} ГБ, свободно {free / 1e9:.2f} ГБ")
+            gb = lambda b: f"{b / 1e9:.2f}".replace(".", ",")
+            raise RuntimeError(f"Не хватает места: нужно {gb(need)} ГБ, свободно {gb(free)} ГБ")
         T.cancel = False
         T.st = {"state": "running", "total_files": len(items), "done_files": 0, "copied": 0, "skipped": 0,
                 "total_bytes": sum(it["size"] for it in items), "done_bytes": 0, "current": "",
@@ -604,6 +620,16 @@ MIME = {".html": "text/html; charset=utf-8", ".js": "application/javascript; cha
         ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon"}
 
 
+def bad_ids_error(requested, valid):
+    """Refuse a transfer whose ids are not (all) in the current list instead of silently copying nothing."""
+    if requested == 0:
+        return "Ничего не выбрано"
+    if valid < requested:
+        return (f"Не найдено файлов: {requested - valid} из {requested}. "
+                "Список на телефоне изменился, обновите его (⟳) и выберите заново.")
+    return None
+
+
 def mime_of(name):
     ext = os.path.splitext(name)[1].lower()
     return {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif",
@@ -697,6 +723,8 @@ class Handler(Base):
                 connect(body["pnp"], devs.get(body["pnp"], ""))
                 return self.send_json({"ok": True})
             if p == "/api/rescan":
+                if S.device is None:
+                    return self.send_json({"error": "Телефон не подключён"}, 400)
                 with S.lock:
                     S.items = []
                     S.scan_gen += 1
@@ -722,7 +750,12 @@ class Handler(Base):
                 dest = body.get("dest") or settings.data.get("dest")
                 if not dest:
                     return self.send_json({"error": "Сначала выберите папку назначения"}, 400)
-                start_transfer(body["ids"], dest, body.get("layout") or settings.data.get("layout", "month"))
+                raw = body.get("ids") or []
+                ids = [i for i in raw if type(i) is int and 0 <= i < len(S.items)]
+                msg = bad_ids_error(len(raw), len(ids))
+                if msg:
+                    return self.send_json({"error": msg}, 400)
+                start_transfer(ids, dest, body.get("layout") or settings.data.get("layout", "month"))
                 return self.send_json({"ok": True})
             if p == "/api/transfer/cancel":
                 T.cancel = True
@@ -767,7 +800,7 @@ class WifiHandler(Base):
         if parts[2] == "check":
             name = os.path.basename(q.get("name", [""])[0])
             size = int(q.get("size", ["0"])[0])
-            it = self._mk_item(name, size, q.get("lm", ["0"])[0])
+            it = self._mk_item(name, size, q.get("lm", [""])[0])
             target = os.path.join(settings.data["dest"], media.dest_rel_path(it, settings.data.get("layout", "month")))
             exists = os.path.exists(target) and os.path.getsize(target) == size
             return self.send_json({"exists": exists})
@@ -775,13 +808,19 @@ class WifiHandler(Base):
 
     @staticmethod
     def _mk_item(name, size, lm):
+        """Date from the name, else the phone's lastModified (ms), else now. A missing or zero lm must not
+        put the file into 1970\\1970-01."""
         dt = media.date_from_name(name)
         if not dt:
             try:
-                dt = datetime.datetime.fromtimestamp(int(lm) / 1000)
+                ms = int(lm)
+                if ms <= 0:
+                    raise ValueError(lm)
+                dt = datetime.datetime.fromtimestamp(ms / 1000)
             except (ValueError, OSError, OverflowError):
                 dt = datetime.datetime.now()
-        return {"name": name, "size": size, "date": dt.replace(microsecond=0).isoformat(), "path": "WiFi"}
+        return {"name": name, "size": size, "date": dt.replace(microsecond=0).isoformat(), "path": "WiFi",
+                "kind": media.kind_of(name) or "image"}
 
     def do_POST(self):
         ok, parts = self._ok()
@@ -791,7 +830,7 @@ class WifiHandler(Base):
         name = os.path.basename(q.get("name", ["file"])[0]).strip() or "file"
         name = "".join(ch for ch in name if ch not in '<>:"/\\|?*')
         size = int(self.headers.get("Content-Length") or 0)
-        it = self._mk_item(name, size, q.get("lm", ["0"])[0])
+        it = self._mk_item(name, size, q.get("lm", [""])[0])
         dest = settings.data["dest"]
         target = os.path.join(dest, media.dest_rel_path(it, settings.data.get("layout", "month")))
         os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -825,7 +864,7 @@ class WifiHandler(Base):
             os.replace(part, target)
             ts = datetime.datetime.fromisoformat(it["date"]).timestamp()
             os.utime(target, (ts, ts))
-            W.received.append({"name": name, "size": size, "path": target, "t": time.time()})
+            W.received.append({"name": name, "size": size, "kind": it["kind"], "path": target, "t": time.time()})
             self.send_json({"ok": True})
         except Exception as e:
             try:
@@ -856,21 +895,43 @@ def open_ui(url):
         webbrowser.open(url)
 
 
-def auto_connect():
-    """Connect to the first phone-like device once, without user action."""
+def watch_pick(devs, cur, gone):
+    """What the device watcher should connect to: (pnp, name) or None, and the new `gone` flag.
+    `cur` is the connected device's PnP id, `gone` whether it has been missing since the last connect."""
+    usb = next(((p, n) for p, n in devs if "usb" in p.lower()), None)
+    if cur is None:
+        return usb, gone
+    d = next(((p, n) for p, n in devs if p == cur), None)
+    if d:
+        # unplugged and plugged back in: the old WPD handle is dead, open it again
+        return (d if gone else None), gone
+    return usb, True  # another phone plugged in instead
+
+
+def device_watch():
+    """Connect a phone plugged in after start (not only at start) and reopen one that was replugged."""
     com_init()
-    try:
-        devs = wpd.list_devices()
-    except Exception:
-        return
-    for pnp, name in devs:
-        if "usb" in pnp.lower():
-            try:
-                connect(pnp, name)
-                log("connected", name)
-            except Exception as e:
-                log("connect failed", name, e)
-            return
+    gone, failed = False, (None, 0.0)
+    while True:
+        try:
+            devs = wpd.list_devices()
+        except Exception:
+            devs = None
+        if devs is not None:
+            cur = S.device.pnp_id if S.device else None
+            pick = None
+            if T.st.get("state") != "running":
+                pick, gone = watch_pick(devs, cur, gone)
+            # a phone that refused to open (locked, still asking about USB mode) is retried every 15 s
+            if pick and not (failed[0] == pick[0] and time.time() - failed[1] < 15):
+                try:
+                    connect(*pick)
+                    log("connected", pick[1])
+                    gone, failed = False, (None, 0.0)
+                except Exception as e:
+                    log("connect failed", pick[1], e)
+                    failed = (pick[0], time.time())
+        time.sleep(3)
 
 
 def watchdog(srv):
@@ -895,7 +956,7 @@ def main():
         return
     srv.daemon_threads = True
     log("PhoneGallery on", url, "ffmpeg:", FFMPEG or "not found")
-    threading.Thread(target=auto_connect, daemon=True).start()
+    threading.Thread(target=device_watch, daemon=True).start()
     if "--no-browser" not in sys.argv:
         open_ui(url)
         threading.Thread(target=watchdog, args=(srv,), daemon=True).start()

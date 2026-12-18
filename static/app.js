@@ -12,11 +12,12 @@ const tiles = new Map();          // i -> element
 let renderTimer = null;
 
 // ------------------------------------------------------------------ utils
+// Decimal units (1 ГБ = 1 000 000 000 байт), the same as the free-space check on the server.
 function fmtSize(b) {
   if (b == null) return "";
   const u = ["Б","КБ","МБ","ГБ","ТБ"]; let i = 0;
-  while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
-  return (i >= 2 ? b.toFixed(1) : Math.round(b)) + " " + u[i];
+  while (b >= 1000 && i < u.length - 1) { b /= 1000; i++; }
+  return (i >= 3 ? b.toFixed(2) : i === 2 ? b.toFixed(1) : String(Math.round(b))).replace(".", ",") + " " + u[i];
 }
 function fmtTime(s) {
   if (!isFinite(s) || s < 0) return "—";
@@ -48,18 +49,15 @@ async function pollDevices() {
     if (d.connected) sel.value = encodeURIComponent(d.connected);
     const present = d.devices.some(x => x.pnp === d.connected);
     st.device = d.connected && present ? d.name : null;
-    if (!d.connected) {
-      const usb = d.devices.find(x => x.pnp.toLowerCase().includes("usb"));
-      if (usb) await api("/api/connect", { pnp: usb.pnp });
-    }
+    // Connecting a newly plugged or replugged phone is done by the server itself (device watcher).
     if (d.connected && !present) { $("#scanInfo").textContent = "Телефон отключён — подключите снова"; st.gone = true; }
-    if (d.connected && present && st.gone) { st.gone = false; await api("/api/connect", { pnp: d.connected }); toast("Телефон снова подключён"); }
+    if (d.connected && present && st.gone) { st.gone = false; toast("Телефон снова подключён"); }
   } catch (e) { console.warn(e); }
 }
 $("#devSel").onchange = async (e) => {
   await api("/api/connect", { pnp: decodeURIComponent(e.target.value) }).catch(err => toast(err.message, true));
 };
-$("#rescan").onclick = () => api("/api/rescan", {});
+$("#rescan").onclick = () => api("/api/rescan", {}).catch(e => toast(e.message, true));
 
 async function pollState() {
   try {
@@ -77,7 +75,7 @@ async function pollState() {
       ? `Сканирую… ${n} файлов · ${s.current || ""}`
       : s.state === "error" ? "Ошибка: " + s.error
       : n ? `${n} файлов · ${fmtSize(st.items.reduce((a, b) => a + b.size, 0))}` : "";
-    $("#scanInfo").title = s.current || "";
+    $("#scanInfo").title = s.current || $("#scanInfo").textContent;
     updateDest();
     if (st.dirty) scheduleRender();
   } catch (e) { console.warn(e); }
@@ -129,6 +127,7 @@ function render() {
   computeOrder();
   const g = $("#gallery");
   $("#empty").classList.toggle("hidden", st.items.length > 0 || st.scan.state === "scanning");
+  updateFilterEmpty();
   const scrollTop = $("#main").scrollTop;
   const frag = document.createDocumentFragment();
   let curM = null, curD = null, mEl, grid;
@@ -157,6 +156,21 @@ function render() {
   updateGroupHeads();
   updateSel();
   buildRail();
+}
+
+// Files exist but the filters hide all of them: say why instead of showing a blank screen.
+function updateFilterEmpty() {
+  const scanning = st.scan.state === "scanning";
+  const show = st.items.length > 0 && st.order.length === 0 && !scanning;
+  $("#emptyFilter").classList.toggle("hidden", !show);
+  if (!show) return;
+  const allCopied = st.onlyNew && st.items.some(it => (st.kind === "all" || it.kind === st.kind) && (!st.src || it.source === st.src));
+  const what = st.kind === "image" ? "фото" : st.kind === "video" ? "видео" : "фото и видео";
+  $("#emptyFilter .big").textContent = allCopied ? "✅" : "🔍";
+  $("#emptyFilter h2").textContent = allCopied ? "Всё уже на ПК" : "Ничего не найдено";
+  $("#emptyFilter p").textContent = allCopied
+    ? `Все ${what}${st.src ? " из «" + st.src + "»" : ""} с телефона уже перенесены. Новые появятся здесь, когда вы снимете что-то ещё.`
+    : "Под выбранные фильтры нет файлов. Выберите «Все» или другой источник.";
 }
 
 function groupItems(g) {
@@ -486,7 +500,7 @@ $("#wifiBtn").onclick = async () => {
     const s = await api("/api/wifi").catch(() => null);
     if (s && $("#wifiRecv")) {
       const act = s.active.map(a => `⏳ ${a.name} — ${Math.floor(a.done / Math.max(1, a.size) * 100)}% из ${fmtSize(a.size)}`);
-      const rec = s.received.slice().reverse().map(r => `✓ ${r.name} · ${fmtSize(r.size)}`);
+      const rec = s.received.slice().reverse().map(r => `✓ ${r.kind === "video" ? "🎬 " : ""}${r.name} · ${fmtSize(r.size)}`);
       $("#wifiRecv").innerHTML = [...act, ...rec].join("<br>") || "Ожидаю файлы…";
       wifiTimer = setTimeout(tick, 1000);
     }
