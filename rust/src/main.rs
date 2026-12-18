@@ -360,10 +360,13 @@ fn vcache_ready(it: &Item) -> Option<PathBuf> {
     (file_size(&p) == Some(it.size)).then_some(p)
 }
 
+/// Upper bound for one ffmpeg run, same as the Python build (`timeout=60`).
+const FFMPEG_TIMEOUT: Duration = Duration::from_secs(60);
+
 fn video_thumb_from_file(src: &Path, out: &Path) -> bool {
     static FF: Mutex<()> = Mutex::new(());
     let Some(ff) = ffmpeg() else { return false };
-    let _g = FF.lock().unwrap();
+    let _g = FF.lock().unwrap_or_else(|e| e.into_inner());
     let run = |seek: bool| {
         use std::ffi::OsStr;
         let o = OsStr::new;
@@ -372,11 +375,17 @@ fn video_thumb_from_file(src: &Path, out: &Path) -> bool {
             args.extend([o("-ss"), o("1")]);
         }
         args.extend([o("-i"), src.as_os_str(), o("-frames:v"), o("1"), o("-vf"), o("scale=320:-2"), out.as_os_str()]);
-        sys::run_hidden(ff, &args);
+        sys::run_hidden(ff, &args, FFMPEG_TIMEOUT)
     };
-    run(true);
-    if file_size(out).unwrap_or(0) == 0 {
-        run(false);
+    let mut res = run(true);
+    if res.is_ok() && file_size(out).unwrap_or(0) == 0 {
+        res = run(false);
+    }
+    if let Err(e) = res {
+        // A killed ffmpeg may leave a truncated JPEG behind; never let it into the cache.
+        let _ = fs::remove_file(out);
+        log(&format!("ffmpeg thumbnail for {}: {e}", src.display()));
+        return false;
     }
     file_size(out).unwrap_or(0) > 0
 }
