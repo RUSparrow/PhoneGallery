@@ -1,4 +1,4 @@
-# PhoneGallery
+# <img src="assets/icon-256.png" width="40" align="top"> PhoneGallery
 
 Приложение для Windows, которое показывает фото и видео с подключённого телефона как галерею (по датам, с миниатюрами) и переносит выбранное на любой диск. Больше не нужно лазить по папкам `DCIM`, `Pictures`, `WhatsApp`, `Telegram` в Проводнике.
 
@@ -73,10 +73,28 @@ python app.py
 - `media.py` — разбор дат из имён файлов, определение источника, шаблоны путей.
 - `app.py` — локальный HTTP-сервер (`127.0.0.1:8765`), сканирование, перенос, кэш миниатюр, Wi-Fi-приём (`:8766`, только с токеном).
 - `static/` — интерфейс (HTML/CSS/JS без фреймворков) и страница загрузки для телефона.
+- `assets/` — иконка приложения.
 
 Сборка exe:
 
 ```
 pip install pyinstaller
-pyinstaller --noconfirm --onefile --noconsole --name PhoneGallery --add-data "static;static" --collect-submodules comtypes --collect-all segno app.py
+pyinstaller --noconfirm --onefile --noconsole --name PhoneGallery --icon assets\PhoneGallery.ico --add-data "static;static" --collect-submodules comtypes --collect-all segno app.py
 ```
+
+## Иконка
+
+Иконка приложения (телефон с фотографией на экране) лежит в `assets/`:
+
+- `icon.svg` — исходник;
+- `PhoneGallery.ico` — для exe, размеры 16, 20, 24, 32, 40, 48, 64, 128 и 256 px;
+- `icon-256.png` — превью.
+
+Python-сборка берёт иконку через `--icon`, Rust-сборка встраивает её сама (`rust/build.rs`). Та же картинка стоит favicon-ом окна. Если поменяли `icon.svg`, пересоберите `.ico`:
+
+```
+pip install cairosvg pillow
+python assets/make_icon.py
+```
+
+Favicon в `static/index.html` и `static/wifi.html` записан прямо в разметку, его нужно обновить вручную.
