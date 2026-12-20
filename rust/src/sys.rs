@@ -3,7 +3,8 @@
 use std::ffi::OsStr;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use windows::core::HSTRING;
@@ -46,8 +47,53 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-pub fn run_hidden(exe: &Path, args: &[&OsStr]) {
-    let _ = Command::new(exe).args(args).creation_flags(CREATE_NO_WINDOW).status();
+/// Why a [`run_hidden`] call did not finish normally.
+#[derive(Debug)]
+pub enum RunError {
+    /// The process could not be started.
+    Spawn(std::io::Error),
+    /// The process ran longer than the limit and was killed.
+    Timeout(Duration),
+    /// Waiting on the process failed.
+    Wait(std::io::Error),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunError::Spawn(e) => write!(f, "failed to start: {e}"),
+            RunError::Timeout(d) => write!(f, "timed out after {} s, process killed", d.as_secs()),
+            RunError::Wait(e) => write!(f, "failed to wait for process: {e}"),
+        }
+    }
+}
+
+/// Run `exe` without a console window and wait at most `timeout`.
+/// On timeout the process is killed (and reaped) and `RunError::Timeout` is returned.
+pub fn run_hidden(exe: &Path, args: &[&OsStr], timeout: Duration) -> Result<ExitStatus, RunError> {
+    let mut child = Command::new(exe)
+        .args(args)
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(RunError::Spawn)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return Ok(st),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(RunError::Timeout(timeout));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(RunError::Wait(e));
+            }
+        }
+    }
 }
 
 pub fn free_space(dir: &str) -> u64 {
