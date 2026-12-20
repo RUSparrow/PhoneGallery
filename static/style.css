@@ -19,11 +19,25 @@ select { background: var(--panel2); border: 1px solid var(--line); border-radius
 
 header#top { position: fixed; top: 0; left: 0; right: 0; height: 56px; display: flex; align-items: center; gap: 18px;
   padding: 0 16px; background: rgba(15,17,21,.92); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); z-index: 20; }
-.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 16px; }
-.device { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.device select { max-width: 220px; }
-#scanInfo { font-size: 13px; white-space: nowrap; }
-.filters { margin-left: auto; display: flex; align-items: center; gap: 12px; }
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 16px; flex: none; }
+/* the device block shrinks first: the file count is cut with "…" instead of running under the filters */
+.device { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; }
+.device select { max-width: 220px; min-width: 90px; flex: 0 1 auto; }
+.device button { flex: none; }
+#scanInfo { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.filters { margin-left: auto; display: flex; align-items: center; gap: 12px; flex: none; }
+.filters .short { display: none; }
+#srcSel { max-width: 200px; }
+@media (max-width: 1280px) {
+  header#top { gap: 12px; padding: 0 12px; }
+  .brand span { display: none; }
+  .device select { max-width: 160px; }
+  .filters { gap: 8px; }
+  .filters .long { display: none; }
+  .filters .short { display: inline; }
+  #srcSel { max-width: 150px; }
+  #zoom { width: 70px; }
+}
 .seg { display: flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 .seg button { border: 0; border-radius: 0; background: transparent; padding: 6px 12px; }
 .seg button.on { background: var(--accent); color: #fff; }
