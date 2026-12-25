@@ -569,34 +569,66 @@ async function refreshCopied() {
 // ------------------------------------------------------------------ Wi-Fi
 let wifiTimer = null;
 $("#wifiBtn").onclick = async () => {
-  if (!st.settings.dest) { toast("Сначала выберите, куда сохранять"); return destModal(false); }
   let w;
   try { w = await api("/api/wifi/start", {}); } catch (e) { return toast(e.message, true); }
-  openModal(`<h3>📶 Приём по Wi-Fi</h3>
-    <div class="qr">${w.qr}<div>
-      <ol style="padding-left:18px;margin:0">
-        <li>Телефон и компьютер должны быть в одной Wi-Fi сети.</li>
-        <li>Наведите камеру телефона на QR-код или откройте в браузере телефона:<div class="url" style="margin:6px 0">${w.url}</div></li>
-        <li>Нажмите «Выбрать фото и видео» и отметьте нужное в галерее телефона.</li>
-      </ol>
-      <div class="muted" style="font-size:12px;margin-top:8px">Файлы сохраняются в <b>${st.settings.dest}</b> по датам. Не блокируйте экран телефона во время отправки. Если Windows спросит про доступ к сети для PhoneGallery — разрешите для частных сетей.</div>
+  const dest = st.settings.dest;
+  openModal(`<h3>📶 Телефон по Wi-Fi</h3>
+    <div class="muted">Телефон и компьютер должны быть в одной сети Wi-Fi.</div>
+    <h4>Вся галерея телефона, без кабеля</h4>
+    <div id="phoneList"></div>
+    <details class="muted" id="byHost"><summary>Телефон не находится</summary>
+      <form class="phone"><input name="host" placeholder="Адрес из приложения, например 192.168.1.20" style="flex:1"><input name="code" class="code" inputmode="numeric" placeholder="Код" autocomplete="off"><button>Подключить</button></form>
+    </details>
+    <h4>Нет приложения на телефоне или нужно отправить только часть фото</h4>
+    <div class="qr">${w.qr}<div>Наведите камеру телефона на QR-код или откройте в его браузере:<div class="url" style="margin:6px 0">${esc(w.url)}</div>
+      Там можно скачать приложение или выбрать фото и отправить их сюда.
+      <div class="muted" style="font-size:12px;margin-top:8px">${dest ? `Отправленное сохраняется в <b>${esc(dest)}</b> по датам.` : "Чтобы принимать фото, сначала выберите внизу окна, куда сохранять."} Если Windows спросит про доступ к сети для PhoneGallery, разрешите для частных сетей.</div>
     </div></div>
-    <div id="wifiRecv" class="recv muted">Ожидаю файлы…</div>
-    <div class="row"><button class="ghost" id="wifiStop">Выключить приём</button><button class="ghost" id="wifiView">📂 Смотреть принятое</button><button class="primary" id="wifiClose">Свернуть</button></div>`);
+    <div id="wifiRecv" class="recv muted"></div>
+    <div class="row"><button class="ghost" id="wifiStop">Выключить приём</button>${dest ? '<button class="ghost" id="wifiView">📂 Смотреть принятое</button>' : ""}<button class="primary" id="wifiClose">Свернуть</button></div>`);
   $("#wifiStop").onclick = async () => { await api("/api/wifi/stop", {}); closeModal(); toast("Приём по Wi-Fi выключен"); };
   $("#wifiClose").onclick = closeModal;
-  $("#wifiView").onclick = async () => { if (await openFolder(st.settings.dest)) closeModal(); };
+  if (dest) $("#wifiView").onclick = async () => { if (await openFolder(dest)) closeModal(); };
+  $("#byHost form").onsubmit = (e) => { e.preventDefault(); const f = e.target; pairPhone(f, { host: f.host.value, code: f.code.value }); };
   const tick = async () => {
-    const s = await api("/api/wifi").catch(() => null);
-    if (s && $("#wifiRecv")) {
-      const act = s.active.map(a => `⏳ ${a.name} — ${Math.floor(a.done / Math.max(1, a.size) * 100)}% из ${fmtSize(a.size)}`);
-      const rec = s.received.slice().reverse().map(r => `✓ ${r.kind === "video" ? "🎬 " : ""}${r.name} · ${fmtSize(r.size)}`);
-      $("#wifiRecv").innerHTML = [...act, ...rec].join("<br>") || "Ожидаю файлы…";
-      wifiTimer = setTimeout(tick, 1000);
+    const [s, p] = await Promise.all([api("/api/wifi").catch(() => null), api("/api/phones").catch(() => null)]);
+    if (!$("#wifiRecv")) return;
+    if (p) showPhones(p.phones);
+    if (s) {
+      const act = s.active.map(a => `⏳ ${esc(a.name)} — ${Math.floor(a.done / Math.max(1, a.size) * 100)}% из ${fmtSize(a.size)}`);
+      const rec = s.received.slice().reverse().map(r => `✓ ${r.kind === "video" ? "🎬 " : ""}${esc(r.name)} · ${fmtSize(r.size)}`);
+      $("#wifiRecv").innerHTML = [...act, ...rec].join("<br>");
     }
+    wifiTimer = setTimeout(tick, 1000);
   };
   tick();
 };
+// Phones with the app that answer on this network. Redrawn only on a change: the user may be typing a code.
+function showPhones(phones) {
+  const box = $("#phoneList");
+  const html = phones.map(p => `<form class="phone" data-id="${esc(p.id)}" data-pnp="${esc(p.pnp)}"><b>📱 ${esc(p.name)}</b>` +
+    (p.paired ? "" : '<input name="code" class="code" inputmode="numeric" placeholder="Код с телефона" autocomplete="off">') +
+    `<button class="primary">${p.paired ? "Открыть" : "Подключить"}</button></form>`).join("") ||
+    '<div class="muted">Ищу телефон… Откройте на нём приложение PhoneGallery и нажмите «Включить».</div>';
+  if (box.dataset.h === html) return;
+  box.innerHTML = html; box.dataset.h = html;
+  box.querySelectorAll("form").forEach(f => f.onsubmit = (e) => {
+    e.preventDefault();
+    if (f.code) pairPhone(f, { id: f.dataset.id, code: f.code.value });
+    else usePhone(f, () => api("/api/connect", { pnp: f.dataset.pnp }));
+  });
+}
+const pairPhone = (f, body) => usePhone(f, () => api("/api/phones/pair", body));
+async function usePhone(form, call) {
+  const btn = form.querySelector("button"); btn.disabled = true;
+  try {
+    const r = await call();
+    const s = await api("/api/wifi").catch(() => null);
+    if (s && !s.active.length) await api("/api/wifi/stop", {}).catch(() => {});   // sending from the browser is not needed now
+    closeModal(); pollDevices(); pollState();
+    toast(r.later ? "Телефон подключён. Он откроется из списка сверху, когда закончится перенос." : "Телефон подключён по Wi-Fi");
+  } catch (e) { toast(e.message, true, 6000); btn.disabled = false; }
+}
 
 // ------------------------------------------------------------------ boot
 // after every script is loaded: polling uses functions from the other files too

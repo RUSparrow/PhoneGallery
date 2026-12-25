@@ -11,6 +11,9 @@
   h1 { font-size: 22px; margin: 0 0 6px; }
   .muted { color: #8b93a5; font-size: 14px; }
   label.pick { display: block; text-align: center; background: #4f8cff; color: #fff; font-weight: 600; padding: 18px; border-radius: 14px; margin: 18px 0 10px; font-size: 18px; }
+  .app { background: #1e222b; border: 1px solid #2a2f3a; border-radius: 14px; padding: 14px 16px; margin-bottom: 26px; }
+  .app a { display: block; text-align: center; color: #fff; background: #2a7d4f; border-radius: 10px; padding: 12px; margin: 12px 0; text-decoration: none; font-weight: 600; }
+  .app ol { padding-left: 20px; margin: 0; }
   input[type=file] { display: none; }
   .tot { margin: 14px 0 6px; font-weight: 600; }
   .bar { height: 10px; background: #1e222b; border-radius: 6px; overflow: hidden; }
@@ -25,6 +28,16 @@
 </head>
 <body>
 <div class="wrap">
+  <div class="app">
+    <b>Вся галерея телефона на компьютере</b>
+    <div class="muted">Поставьте приложение один раз. С ним компьютер видит все фото и видео, как по кабелю, и выбирать их здесь не нужно. Нужен Android 11 или новее.</div>
+    <a id="apk">Скачать приложение</a>
+    <ol class="muted">
+      <li>Откройте скачанный файл. Если телефон спросит, разрешите браузеру устанавливать приложения.</li>
+      <li>В приложении разрешите доступ к файлам и нажмите «Включить».</li>
+      <li>На компьютере введите код с экрана телефона.</li>
+    </ol>
+  </div>
   <h1>📤 Отправить фото на компьютер</h1>
   <div class="muted">Выберите фото и видео — они сохранятся на компьютере по датам. Большие видео тоже можно. Не выключайте экран, пока идёт отправка.</div>
   <label class="pick">Выбрать фото и видео<input type="file" id="f" multiple accept="image/*,video/*"></label>
@@ -36,6 +49,7 @@
 <script>
 const base = location.pathname.replace(/\/$/, "");
 const $ = (s) => document.querySelector(s);
+$("#apk").href = base + "/PhoneGallery.apk";
 let queue = [], busy = false, totalBytes = 0, doneBytes = 0;
 const fmt = (b) => { const u = ["Б","КБ","МБ","ГБ"]; let i = 0; while (b >= 1024 && i < 3) { b /= 1024; i++; } return (i >= 2 ? b.toFixed(1) : Math.round(b)) + " " + u[i]; };
 function upd() {
@@ -58,6 +72,7 @@ function send(q) {
     const f = q.file, s = q.li.lastChild;
     const qs = `name=${encodeURIComponent(f.name)}&lm=${f.lastModified}&size=${f.size}`;
     fetch(`${base}/check?${qs}`).then(r => r.json()).then(c => {
+      if (c.error) { q.state = "err"; q.li.className = "err"; s.textContent = c.error; return res(); }
       if (c.exists) { q.state = "skip"; q.li.className = "ok"; s.textContent = "уже есть"; doneBytes += f.size; return res(); }
       const x = new XMLHttpRequest();
       x.open("POST", `${base}/upload?${qs}`);

@@ -264,19 +264,6 @@ impl Device {
         let size = (opt as usize).max(1024 * 1024);
         Ok(Stream { dev: self, stream, buf: vec![0u8; size] })
     }
-
-    pub fn read_all(&self, obj: &str, thumb: bool) -> Res<Vec<u8>> {
-        let mut s = self.open_stream(obj, thumb)?;
-        let mut out = Vec::new();
-        loop {
-            let ch = s.next_chunk()?;
-            if ch.is_empty() {
-                break;
-            }
-            out.extend_from_slice(ch);
-        }
-        Ok(out)
-    }
 }
 
 unsafe fn date(vals: &IPortableDeviceValues, k: &PROPERTYKEY) -> Option<NaiveDateTime> {

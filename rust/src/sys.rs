@@ -347,6 +347,10 @@ pub fn open_ui(url: &str, data_dir: &Path) {
     }
 }
 
+pub fn pc_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Компьютер".into())
+}
+
 pub fn lan_ip() -> String {
     std::net::UdpSocket::bind("0.0.0.0:0")
         .and_then(|s| {

@@ -165,6 +165,11 @@ footer .sel, footer .dest { display: flex; align-items: center; gap: 10px; min-w
 .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
 .qr { display: flex; gap: 18px; align-items: center; margin: 12px 0; }
 .qr svg { width: 200px; height: 200px; border-radius: 8px; flex: none; }
+.mbox h4 { margin: 18px 0 8px; }
+.phone { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+.phone b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phone input { min-width: 0; background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; }
+.phone .code { width: 130px; }
 .url { font-family: Consolas, monospace; background: var(--panel2); padding: 6px 10px; border-radius: 6px; user-select: all; word-break: break-all; }
 .recv { font-size: 12px; max-height: 180px; overflow: auto; }
 .toast { position: fixed; left: 50%; bottom: 76px; transform: translateX(-50%); background: var(--panel2); border: 1px solid var(--line);
