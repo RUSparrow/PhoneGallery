@@ -1,5 +1,5 @@
 "use strict";
-// Deleting files and the phone's trash. Uses st, api, $, openModal… from app.js.
+// Deleting files and the phone's trash. Uses st, api, $, openModal… from app.js and the viewer from viewer.js.
 
 const plural = (n, one, few, many) => {
   const d = n % 10, h = n % 100;
@@ -103,9 +103,9 @@ function applyDeleted(d) {
     next = st.order.slice(k + 1).find(left) ?? st.order.slice(0, Math.max(0, k)).reverse().find(left) ?? -1;
   }
   for (const i of gone) { Object.assign(st.items[i], flags); st.sel.delete(i); }
+  updateTrash(); render(); pollState();
   if (next === -1) closeLb();
   else if (next != null) openLb(next);
-  updateTrash(); render(); pollState();
 }
 $("#dCancel").onclick = () => api("/api/delete/cancel", {});
 $("#dClose").onclick = () => $("#dpan").classList.add("hidden");

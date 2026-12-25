@@ -94,6 +94,7 @@ async function loadState() {
     const since = st.items.length;
     const d = await api("/api/state?since=" + since);
     if (d.gen !== st.gen) {           // device changed / rescan
+      mqEnd();
       st.gen = d.gen; st.items = []; st.sel.clear(); tiles.clear(); $("#gallery").innerHTML = "";
       if (lbI != null) closeLb();     // its index belongs to the old list
       st.dirty = true;
@@ -156,6 +157,8 @@ function tileFor(it) {
 
 const EMPTY_PHONE = [$("#empty h2").textContent, $("#empty p").innerHTML];
 function render() {
+  st.dirty = true;
+  if (mq) return;                 // not under the user's hand: mqEnd() renders
   st.dirty = false;
   computeOrder();
   const g = $("#gallery");
@@ -267,7 +270,7 @@ function retryVideoThumbs() {
 function updateSel() {
   let n = 0, size = 0, newN = 0;
   for (const i of st.sel) { const it = st.items[i]; if (!it) continue; n++; size += it.size; if (!it.copied) newN++; }
-  $("#selInfo").textContent = n ? `Выбрано: ${n} · ${fmtSize(size)}` + (n !== newN ? ` (новых ${newN})` : "") : "Ничего не выбрано";
+  $("#selInfo").textContent = n ? `Выбрано: ${n} · ${fmtSize(size)}` + (!st.local && n !== newN ? ` (новых ${newN})` : "") : "Ничего не выбрано";
   $("#goBtn").disabled = !n;
   $("#goBtn").textContent = n ? `Перенести ${n}` : "Перенести";
   $("#selClear").classList.toggle("hidden", !n);
@@ -310,6 +313,104 @@ $("#gallery").addEventListener("mouseover", (e) => {
 });
 window.addEventListener("mouseup", () => { if (dragSel && dragSel.moved) { st.last = null; setTimeout(() => (dragSel = null)); } else dragSel = null; });
 $("#gallery").addEventListener("click", (e) => { if (dragSel && dragSel.moved) e.stopImmediatePropagation(); }, true);
+
+// ------------------------------------------------------------------ rubber-band selection, as in a Windows folder
+// Press anywhere in the gallery and drag. Plain: selects what the frame touches; Shift: adds to the selection; Ctrl: inverts.
+const GAP = 4;                    // .grid gap in style.css
+let mqStart = null, mq = null, mqClick = false;
+$("#main").addEventListener("mousedown", (e) => {
+  if (e.button || !st.order.length || e.target.closest(".ck, .selc, button")) return;
+  mqStart = { x: e.clientX, y: e.clientY };
+});
+window.addEventListener("mousemove", (e) => {
+  if (!mqStart && !mq) return;
+  if (!(e.buttons & 1)) return mqEnd();   // released outside the window
+  if (!mq) {
+    if (Math.hypot(e.clientX - mqStart.x, e.clientY - mqStart.y) < 6) return;
+    if (!mqBegin(e)) return;
+  }
+  mq.cx = e.clientX; mq.cy = e.clientY;
+});
+window.addEventListener("mouseup", () => {
+  if (mq || mqClick) { mqClick = true; setTimeout(() => (mqClick = false)); }   // this click ends the frame, it is not for the tile
+  mqEnd();
+});
+window.addEventListener("click", (e) => { if (mqClick) { mqClick = false; e.stopImmediatePropagation(); } }, true);
+
+function mqBegin(e) {
+  const days = [...document.querySelectorAll("#gallery .day")].map(el => ({ el, ids: null }));
+  if (!days.length) { mqStart = null; return false; }
+  // The start point is tied to its day, because days get their real height only when they are scrolled into view.
+  const a = (days.find(d => d.el.getBoundingClientRect().bottom >= mqStart.y) || days[days.length - 1]).el;
+  const r = a.getBoundingClientRect(), box = document.createElement("div");
+  box.id = "marquee"; document.body.appendChild(box);
+  mq = { days, a, ax: mqStart.x - r.left, ay: mqStart.y - r.top, box, before: new Set(st.sel), hits: new Set(),
+         mode: e.ctrlKey ? "xor" : e.shiftKey ? "add" : "new", cx: e.clientX, cy: e.clientY, raf: 0 };
+  mqStart = null;
+  if (mq.mode === "new") for (const i of mq.before) mqSet(i, false);
+  document.body.classList.add("marquee");
+  mq.raf = requestAnimationFrame(mqFrame);
+  return true;
+}
+function mqSet(i, on) {
+  if (on) st.sel.add(i); else st.sel.delete(i);
+  const t = tiles.get(i); if (t) t.classList.toggle("sel", on);
+}
+function mqFrame() {
+  if (!mq) return;
+  mqUpdate(); mq.raf = requestAnimationFrame(mqFrame);
+}
+function mqUpdate() {
+  const main = $("#main"), view = main.getBoundingClientRect();
+  const over = mq.cy < view.top + 30 ? mq.cy - view.top - 30 : mq.cy > view.bottom - 30 ? mq.cy - view.bottom + 30 : 0;
+  if (over) main.scrollTop += Math.max(-60, Math.min(60, over));   // scroll at the edges, faster further out
+  const r = mq.a.getBoundingClientRect(), sx = r.left + mq.ax, sy = r.top + mq.ay;
+  const L = Math.min(sx, mq.cx), R = Math.max(sx, mq.cx), T = Math.min(sy, mq.cy), B = Math.max(sy, mq.cy);
+  const cl = (v, a, b) => Math.max(a, Math.min(b, v));
+  const x = cl(L, view.left, view.right), y = cl(T, view.top, view.bottom);
+  Object.assign(mq.box.style, { left: x + "px", top: y + "px",
+    width: cl(R, view.left, view.right) - x + "px", height: cl(B, view.top, view.bottom) - y + "px" });
+  const hits = mqHits(L, R, T, B);
+  let changed = hits.size !== mq.hits.size;
+  for (const i of hits) if (!mq.hits.has(i)) { changed = true; mqSet(i, mq.mode !== "xor" || !mq.before.has(i)); }
+  for (const i of mq.hits) if (!hits.has(i)) { changed = true; mqSet(i, mq.mode !== "new" && mq.before.has(i)); }
+  mq.hits = hits;
+  if (changed) updateSel();
+}
+// Tiles touched by the frame. Their places are computed from the grid: asking the browser would lay out every hidden day.
+function mqHits(L, R, T, B) {
+  const hits = new Set(), size = +$("#zoom").value;
+  for (const d of mq.days) {
+    const r = d.el.getBoundingClientRect();
+    if (r.bottom < T || r.top > B) continue;
+    if (!d.ids) d.ids = [...d.el.lastChild.children].map(t => +t.dataset.i);
+    const cols = Math.max(1, Math.floor((r.width + GAP) / (size + GAP))), cell = (r.width - GAP * (cols - 1)) / cols, step = cell + GAP;
+    const top = r.bottom - Math.ceil(d.ids.length / cols) * step + GAP;
+    const whole = T <= r.top && B >= r.bottom;
+    d.ids.forEach((i, n) => {
+      const x = r.left + (n % cols) * step, y = top + Math.floor(n / cols) * step;
+      if (x <= R && x + cell >= L && (whole || (y <= B && y + cell >= T))) hits.add(i);
+    });
+  }
+  return hits;
+}
+function mqEnd() {
+  mqStart = null;
+  if (!mq) return;
+  mqUpdate();                     // the last move may not have been drawn yet
+  cancelAnimationFrame(mq.raf); mq.box.remove();
+  if (mq.hits.size) st.last = [...mq.hits].pop();
+  mq = null; document.body.classList.remove("marquee");
+  updateGroupHeads(); updateSel();
+  if (st.dirty) render();
+}
+function mqCancel() {
+  const before = mq.before;
+  mqEnd(); mqClick = true;
+  for (const i of [...st.sel]) if (!before.has(i)) mqSet(i, false);
+  for (const i of before) mqSet(i, true);
+  updateGroupHeads(); updateSel();
+}
 
 $("#selClear").onclick = () => setSel([...st.sel], false);
 $("#selNew").onclick = () => setSel(st.order.filter(i => !st.items[i].copied), true);
@@ -367,64 +468,12 @@ $("#main").addEventListener("scroll", railPos, { passive: true });
 window.addEventListener("resize", () => buildRail());
 
 // ------------------------------------------------------------------ lightbox
-let lbI = null, lbPoll = null;
-function openLb(i) {
-  lbI = i; $("#lb").classList.remove("hidden"); showLb();
-}
-function closeLb() {
-  $("#lb").classList.add("hidden"); $("#lbStage").innerHTML = ""; lbI = null; clearTimeout(lbPoll);
-}
-async function showLb() {
-  clearTimeout(lbPoll);
-  const it = st.items[lbI], stage = $("#lbStage");
-  const d = new Date(it.date);
-  $("#lbInfo").innerHTML = `<b>${it.name}</b><span>${d.getDate()} ${MONTHS_G[d.getMonth()]} ${d.getFullYear()}, ${it.date.slice(11, 16)}${it.dsrc === "mtime" ? " (дата файла)" : ""}</span>
-    <span>${fmtSize(it.size)}</span><span>${it.path}</span>${it.copied ? (st.local ? "" : '<span style="color:var(--ok)">✓ уже на ПК</span> ') + '<button class="ghost" id="lbShow">Показать в папке</button>' : ""}
-    <span style="margin-left:auto"></span>${st.local ? "" : `<button class="ghost" id="lbSel">${st.sel.has(lbI) ? "✓ Выбрано" : "Выбрать"}</button>`}<button class="ghost danger" id="lbDel" title="Удалить (Delete)">🗑 Удалить</button>`;
-  $("#lbDel").onclick = () => deleteModal([lbI]);
-  if ($("#lbSel")) $("#lbSel").onclick = () => { setSel([lbI], !st.sel.has(lbI)); showLb(); };
-  if ($("#lbShow")) $("#lbShow").onclick = () => api("/api/open", { i: lbI });
-  if (it.kind === "image") {
-    stage.innerHTML = `<div class="loading">Загрузка…</div>`;
-    const img = new Image(); const want = lbI;
-    img.onload = () => { if (lbI === want) stage.replaceChildren(img); };
-    img.onerror = () => { if (lbI === want) stage.innerHTML = `<div class="loading">Этот формат браузер не показывает (${it.name.split(".").pop()}).<br>${st.local ? "Нажмите «Показать в папке», чтобы открыть его в другой программе." : "Файл всё равно перенесётся."}</div>`; };
-    img.src = "/api/view?i=" + it.i;
-  } else {
-    const want = lbI;
-    const step = async () => {
-      if (lbI !== want) return;
-      const p = await api("/api/video_prep?i=" + it.i).catch(() => ({}));
-      if (p.state === "ready") {
-        stage.innerHTML = `<video controls autoplay src="/api/view?i=${it.i}"></video>`;
-      } else if ((p.state || "").startsWith("error")) {
-        stage.innerHTML = `<div class="loading">Не удалось загрузить видео: ${p.state}</div>`;
-      } else {
-        const pct = p.total ? Math.floor(p.done / p.total * 100) : 0;
-        stage.innerHTML = `<div class="loading">🎬 Загружаю видео с телефона для просмотра… ${pct}%<br><span class="muted">${fmtSize(p.done)} из ${fmtSize(p.total)}<br>(MTP не умеет перематывать, поэтому видео сначала копируется во временный кэш)</span></div>`;
-        lbPoll = setTimeout(step, 400);
-      }
-    };
-    step();
-  }
-}
-function lbGo(delta) {
-  const k = st.order.indexOf(lbI) + delta;
-  if (k >= 0 && k < st.order.length) { lbI = st.order[k]; showLb(); }
-}
-$("#lbClose").onclick = closeLb; $("#lbPrev").onclick = () => lbGo(-1); $("#lbNext").onclick = () => lbGo(1);
-$("#lb").addEventListener("click", (e) => { if (e.target.id === "lb" || e.target.id === "lbStage") closeLb(); });
+initViewer();                     // viewer.js
 
 document.addEventListener("keydown", (e) => {
   if (!$("#modal").classList.contains("hidden")) { if (e.key === "Escape") closeModal(); return; }
-  if (lbI != null) {
-    if (e.key === "Escape") closeLb();
-    else if (e.key === "Delete") deleteModal([lbI]);
-    else if (e.key === "ArrowLeft") lbGo(-1);
-    else if (e.key === "ArrowRight") lbGo(1);
-    else if (e.key === " " && !st.local) { e.preventDefault(); setSel([lbI], !st.sel.has(lbI)); showLb(); }
-    return;
-  }
+  if (lbI != null) return lbKey(e);
+  if (mq) { if (e.key === "Escape") mqCancel(); return; }
   if (e.key === "Delete" && st.sel.size && e.target.tagName !== "INPUT") return deleteModal([...st.sel]);
   if (e.key === "Escape") setSel([...st.sel], false);
   if (e.key === "a" && e.ctrlKey && e.target.tagName !== "INPUT") { e.preventDefault(); setSel(st.order, true); }
