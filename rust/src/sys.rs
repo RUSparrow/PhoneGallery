@@ -4,11 +4,13 @@ use std::ffi::OsStr;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use windows::core::{GUID, HSTRING};
-use windows::Win32::Foundation::SIZE;
+use windows::core::{implement, Result as WinResult, GUID, HRESULT, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{E_ABORT, SIZE};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HPALETTE};
 use windows::Win32::Graphics::GdiPlus::{
     GdipCreateBitmapFromHBITMAP, GdipDisposeImage, GdipSaveImageToFile, GdiplusStartup, GdiplusStartupInput, GpBitmap,
@@ -17,8 +19,10 @@ use windows::Win32::Graphics::GdiPlus::{
 use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName,
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH, SIIGBF_THUMBNAILONLY,
+    FileOpenDialog, FileOperation, IFileOpenDialog, IFileOperation, IFileOperationProgressSink,
+    IFileOperationProgressSink_Impl, IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, FOFX_ADDUNDORECORD,
+    FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_SILENT,
+    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH, SIIGBF_THUMBNAILONLY, TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
@@ -200,6 +204,118 @@ unsafe fn shell_thumb_sta(path: &HSTRING, out: &HSTRING, size: i32) -> bool {
     }
     let _ = DeleteObject(hbm);
     ok
+}
+
+/// Stops a delete that Windows cannot turn into "move to the Recycle Bin".
+#[implement(IFileOperationProgressSink)]
+struct RecycleSink {
+    no_bin: Arc<AtomicBool>,
+    hr: Arc<AtomicI32>,
+}
+
+#[allow(non_snake_case)]
+impl IFileOperationProgressSink_Impl for RecycleSink_Impl {
+    fn PreDeleteItem(&self, flags: u32, _: Option<&IShellItem>) -> WinResult<()> {
+        if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 != 0 {
+            return Ok(());
+        }
+        self.no_bin.store(true, Ordering::SeqCst);
+        Err(E_ABORT.into())
+    }
+    fn PostDeleteItem(&self, _: u32, _: Option<&IShellItem>, hr: HRESULT, _: Option<&IShellItem>) -> WinResult<()> {
+        self.hr.store(hr.0, Ordering::SeqCst);
+        Ok(())
+    }
+    fn StartOperations(&self) -> WinResult<()> {
+        Ok(())
+    }
+    fn FinishOperations(&self, _: HRESULT) -> WinResult<()> {
+        Ok(())
+    }
+    fn PreRenameItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR) -> WinResult<()> {
+        Ok(())
+    }
+    fn PostRenameItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR, _: HRESULT, _: Option<&IShellItem>) -> WinResult<()> {
+        Ok(())
+    }
+    fn PreMoveItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR) -> WinResult<()> {
+        Ok(())
+    }
+    fn PostMoveItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR, _: HRESULT, _: Option<&IShellItem>) -> WinResult<()> {
+        Ok(())
+    }
+    fn PreCopyItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR) -> WinResult<()> {
+        Ok(())
+    }
+    fn PostCopyItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR, _: HRESULT, _: Option<&IShellItem>) -> WinResult<()> {
+        Ok(())
+    }
+    fn PreNewItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR) -> WinResult<()> {
+        Ok(())
+    }
+    fn PostNewItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Option<&IShellItem>) -> WinResult<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _: u32, _: u32) -> WinResult<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> WinResult<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> WinResult<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> WinResult<()> {
+        Ok(())
+    }
+}
+
+/// Put a file into the Recycle Bin. A disk without one (flash drive, network folder) would delete the file for good
+/// and silently, so there it is left alone and an error is returned.
+pub fn recycle(path: &Path) -> Result<(), String> {
+    let path = path.to_path_buf();
+    std::thread::spawn(move || unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(|e| e.message().to_string())?;
+        let r = recycle_sta(&path);
+        CoUninitialize();
+        r
+    })
+    .join()
+    .unwrap_or_else(|_| Err("сбой при удалении".into()))
+}
+
+unsafe fn recycle_sta(path: &Path) -> Result<(), String> {
+    let msg = |e: windows::core::Error| e.message().to_string();
+    let (no_bin, hr) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicI32::new(0)));
+    let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).map_err(msg)?;
+    let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER).map_err(msg)?;
+    op.SetOperationFlags(
+        FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_NOERRORUI | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD,
+    )
+    .map_err(msg)?;
+    let sink: IFileOperationProgressSink = RecycleSink { no_bin: no_bin.clone(), hr: hr.clone() }.into();
+    let cookie = op.Advise(&sink).map_err(msg)?;
+    let done = op.DeleteItem(&item, None).and_then(|_| op.PerformOperations());
+    let _ = op.Unadvise(cookie);
+    if no_bin.load(Ordering::SeqCst) {
+        return Err("на этом диске нет корзины Windows, файл не тронут".into());
+    }
+    done.map_err(msg)?;
+    if path.exists() {
+        let hr = hr.load(Ordering::SeqCst);
+        // sharing violation, lock violation, COPYENGINE_E_SHARING_VIOLATION_SRC
+        let in_use = matches!(hr as u32, 0x8007_0020 | 0x8007_0021 | 0x8027_0027);
+        return Err(if hr == 0 || in_use {
+            "файл занят другой программой".into()
+        } else {
+            format!("Windows не удалила файл ({hr:#x})")
+        });
+    }
+    Ok(())
+}
+
+pub fn open_recycle_bin() {
+    let _ = Command::new("explorer").arg("shell:RecycleBinFolder").spawn();
 }
 
 pub fn explorer_select(p: &Path) {

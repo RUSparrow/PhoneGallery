@@ -7,6 +7,7 @@ const WD = ["вс","пн","вт","ср","чт","пт","сб"];
 const st = {
   items: [], gen: -1, order: [], sel: new Set(), last: null,
   kind: "all", onlyNew: false, src: "", local: null, scan: {}, settings: {}, dirty: true,
+  trash: false,                   // showing the phone's trash instead of the gallery
 };
 const tiles = new Map();          // i -> element
 let renderTimer = null;
@@ -40,6 +41,9 @@ const esc = (s) => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const FOLDER = "folder:";         // prefix of folder entries in the device list
 const dkey = (it) => it.date.slice(0, 10);
 const mkey = (it) => it.date.slice(0, 7);
+// Deleted and trashed files stay in st.items (their numbers must not shift) but leave the gallery.
+const inGallery = (it) => !it.trashed && !it.deleted;
+const inView = (it) => !it.deleted && !!it.trashed === st.trash;
 
 // ------------------------------------------------------------------ devices & polling
 async function pollDevices() {
@@ -99,14 +103,14 @@ async function loadState() {
     if (st.local !== d.local) { st.local = d.local; document.body.classList.toggle("local", !!d.local); st.dirty = true; }
     if (d.since === st.items.length && d.items.length) { st.items.push(...d.items); st.dirty = true; }
     st.scan = d.scan; st.settings = d.settings;
-    const n = st.items.length;
+    const live = st.items.filter(inGallery), n = live.length;
     const s = d.scan;
     $("#scanInfo").textContent = s.state === "scanning"
       ? `Сканирую… ${n} файлов · ${s.current || ""}`
       : s.state === "error" ? "Ошибка: " + s.error
-      : n ? `${n} файлов · ${fmtSize(st.items.reduce((a, b) => a + b.size, 0))}` : "";
+      : n ? `${n} файлов · ${fmtSize(live.reduce((a, b) => a + b.size, 0))}` : "";
     $("#scanInfo").title = s.current || $("#scanInfo").textContent;
-    updateDest();
+    updateDest(); updateTrash();
     if (st.dirty) scheduleRender();
   } catch (e) { console.warn(e); }
 }
@@ -114,13 +118,13 @@ async function loadState() {
 // ------------------------------------------------------------------ filtering + rendering
 function computeOrder() {
   const srcs = new Map();
-  for (const it of st.items) srcs.set(it.source, (srcs.get(it.source) || 0) + 1);
+  for (const it of st.items) if (inView(it)) srcs.set(it.source, (srcs.get(it.source) || 0) + 1);
   const ss = $("#srcSel"), cur = ss.value;
   const html = '<option value="">Все источники</option>' +
     [...srcs.entries()].sort((a, b) => b[1] - a[1]).map(([k, v]) => `<option value="${k}">${k} (${v})</option>`).join("");
   if (ss.dataset.h !== html) { ss.innerHTML = html; ss.dataset.h = html; ss.value = cur; }
-  st.order = st.items.filter(it =>
-    (st.kind === "all" || it.kind === st.kind) && (!st.onlyNew || st.local || !it.copied) && (!st.src || it.source === st.src)
+  st.order = st.items.filter(it => inView(it) &&
+    (st.kind === "all" || it.kind === st.kind) && (!st.onlyNew || st.local || st.trash || !it.copied) && (!st.src || it.source === st.src)
   ).sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.i - a.i)).map(it => it.i);
 }
 
@@ -158,7 +162,7 @@ function render() {
   st.dirty = false;
   computeOrder();
   const g = $("#gallery");
-  $("#empty").classList.toggle("hidden", st.items.length > 0 || st.scan.state === "scanning");
+  $("#empty").classList.toggle("hidden", st.trash || st.items.some(inGallery) || st.scan.state === "scanning");
   $("#empty h2").textContent = st.local ? "В этой папке нет фото и видео" : EMPTY_PHONE[0];
   $("#empty p").innerHTML = st.local ? `${esc(st.local)}<br>Выберите другую папку или подключите телефон.` : EMPTY_PHONE[1];
   updateFilterEmpty();
@@ -195,10 +199,10 @@ function render() {
 // Files exist but the filters hide all of them: say why instead of showing a blank screen.
 function updateFilterEmpty() {
   const scanning = st.scan.state === "scanning";
-  const show = st.items.length > 0 && st.order.length === 0 && !scanning;
+  const show = !st.trash && st.items.some(inGallery) && st.order.length === 0 && !scanning;
   $("#emptyFilter").classList.toggle("hidden", !show);
   if (!show) return;
-  const allCopied = st.onlyNew && !st.local && st.items.some(it => (st.kind === "all" || it.kind === st.kind) && (!st.src || it.source === st.src));
+  const allCopied = st.onlyNew && !st.local && st.items.some(it => inGallery(it) && (st.kind === "all" || it.kind === st.kind) && (!st.src || it.source === st.src));
   const what = st.kind === "image" ? "фото" : st.kind === "video" ? "видео" : "фото и видео";
   $("#emptyFilter .big").textContent = allCopied ? "✅" : "🔍";
   $("#emptyFilter h2").textContent = allCopied ? "Всё уже на ПК" : "Ничего не найдено";
@@ -270,6 +274,8 @@ function updateSel() {
   $("#goBtn").disabled = !n;
   $("#goBtn").textContent = n ? `Перенести ${n}` : "Перенести";
   $("#selClear").classList.toggle("hidden", !n);
+  $("#delBtn").classList.toggle("hidden", !n);
+  $("#restoreBtn").classList.toggle("hidden", !n || !st.trash);
   document.body.classList.toggle("selecting", n > 0);
 }
 function setSel(ids, on) {
@@ -468,6 +474,7 @@ document.addEventListener("keydown", (e) => {
   if (!$("#modal").classList.contains("hidden")) { if (e.key === "Escape") closeModal(); return; }
   if (lbI != null) return lbKey(e);
   if (mq) { if (e.key === "Escape") mqCancel(); return; }
+  if (e.key === "Delete" && st.sel.size && e.target.tagName !== "INPUT") return deleteModal([...st.sel]);
   if (e.key === "Escape") setSel([...st.sel], false);
   if (e.key === "a" && e.ctrlKey && e.target.tagName !== "INPUT") { e.preventDefault(); setSel(st.order, true); }
 });
@@ -592,6 +599,10 @@ $("#wifiBtn").onclick = async () => {
 };
 
 // ------------------------------------------------------------------ boot
-pollDevices(); setInterval(pollDevices, 4000);
-pollState();
-pollTransfer();
+// after every script is loaded: polling uses functions from the other files too
+window.addEventListener("DOMContentLoaded", () => {
+  pollDevices(); setInterval(pollDevices, 4000);
+  pollState();
+  pollTransfer();
+  pollDelete(true);
+});

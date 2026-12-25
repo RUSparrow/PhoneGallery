@@ -172,7 +172,9 @@ function lbInfo() {
     <span>${d.getDate()} ${MONTHS_G[d.getMonth()]} ${d.getFullYear()}, ${it.date.slice(11, 16)}${it.dsrc === "mtime" ? " (дата файла)" : ""}</span>
     <span>${fmtSize(it.size)}</span><span class="ell" title="${esc(it.path)}">${esc(it.path)}</span>
     <span style="margin-left:auto"></span>${it.copied ? (st.local ? "" : '<span style="color:var(--ok)">✓ уже на ПК</span>') + '<button class="ghost" id="lbShow">Показать в папке</button>' : ""}
-    <button class="ghost" id="lbSel">${st.sel.has(lbI) ? "✓ Выбрано" : "Выбрать"}</button>`;
+    <button class="ghost" id="lbSel">${st.sel.has(lbI) ? "✓ Выбрано" : "Выбрать"}</button>
+    <button class="ghost danger" id="lbDel" title="Удалить (Delete)">🗑 Удалить</button>`;
+  $("#lbDel").onclick = () => deleteModal([lbI]);
   $("#lbSel").onclick = lbToggleSel;
   if ($("#lbShow")) $("#lbShow").onclick = () => api("/api/open", { i: lbI }).catch(e => toast(e.message, true));
 }
@@ -215,6 +217,7 @@ function lbKey(e) {
   if (k === "Escape") closeLb();
   else if (k === "ArrowLeft") lbGo(-1);
   else if (k === "ArrowRight") lbGo(1);
+  else if (k === "Delete") deleteModal([lbI]);
   else if (k === "Home") lbGo(-st.order.indexOf(lbI));
   else if (k === "End") lbGo(end);
   else if (k === "+" || k === "=") zoomTo(vw.s * 1.25);
