@@ -38,7 +38,7 @@ def _request(host, port, method, path, query=None, key=None, headers=None, timeo
     try:
         conn.request(method, url, headers=h)
         resp = conn.getresponse()
-        if resp.status >= 400:
+        if resp.status >= 400 and resp.status != 416:  # 416: a range past the end, for the browser to know
             try:
                 msg = json.loads(resp.read()).get("error")
             except Exception:

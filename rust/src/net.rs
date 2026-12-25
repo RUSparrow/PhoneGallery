@@ -126,7 +126,7 @@ fn request(addr: SocketAddr, method: &str, path: &str, q: &[(&str, &str)], key: 
     if a.code == 401 {
         return Err(UNPAIRED.into());
     }
-    if a.code >= 400 {
+    if a.code >= 400 && a.code != 416 { // 416: a range past the end, for the browser to know
         let code = a.code;
         let msg = a.body.json().ok().and_then(|v| v["error"].as_str().map(String::from));
         return Err(msg.unwrap_or_else(|| format!("телефон ответил ошибкой {code}")));
