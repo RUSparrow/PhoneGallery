@@ -21,6 +21,8 @@ _FLAGS = (_FOF_SILENT | _FOF_NOCONFIRMATION | _FOF_ALLOWUNDO | _FOF_NOCONFIRMMKD
           | _FOFX_RECYCLEONDELETE | _FOFX_ADDUNDORECORD)
 _TSF_DELETE_RECYCLE_IF_POSSIBLE = 0x80
 _E_ABORT = -2147467260  # 0x80004004
+# sharing violation, lock violation, COPYENGINE_E_SHARING_VIOLATION_SRC
+_IN_USE = (0x80070020, 0x80070021, 0x80270027)
 
 NO_BIN = "на этом диске нет корзины Windows, файл не тронут"
 
@@ -129,7 +131,7 @@ def _recycle(path):
     if sink.no_bin:
         raise OSError(NO_BIN)
     if os.path.exists(path):
-        raise OSError("файл занят другой программой" if sink.hr & 0xFFFF in (32, 33) or not sink.hr
+        raise OSError("файл занят другой программой" if sink.hr & 0xFFFFFFFF in _IN_USE or not sink.hr
                       else f"Windows не удалила файл ({sink.hr & 0xFFFFFFFF:#x})")
 
 

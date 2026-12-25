@@ -303,7 +303,9 @@ unsafe fn recycle_sta(path: &Path) -> Result<(), String> {
     done.map_err(msg)?;
     if path.exists() {
         let hr = hr.load(Ordering::SeqCst);
-        return Err(if hr == 0 || matches!(hr & 0xFFFF, 32 | 33) {
+        // sharing violation, lock violation, COPYENGINE_E_SHARING_VIOLATION_SRC
+        let in_use = matches!(hr as u32, 0x8007_0020 | 0x8007_0021 | 0x8027_0027);
+        return Err(if hr == 0 || in_use {
             "файл занят другой программой".into()
         } else {
             format!("Windows не удалила файл ({hr:#x})")
