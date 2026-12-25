@@ -33,7 +33,7 @@ header#top { position: fixed; top: 0; left: 0; right: 0; height: 56px; display: 
   .brand span { display: none; }
   .device select { max-width: 160px; }
   .filters { gap: 8px; }
-  .filters .long { display: none; }
+  .filters .long, .device .long { display: none; }
   .filters .short { display: inline; }
   #srcSel { max-width: 150px; }
   #zoom { width: 70px; }
@@ -92,6 +92,10 @@ nav#rail .m { position: absolute; right: 8px; width: 6px; height: 6px; border-ra
 nav#rail .pos { position: absolute; right: 0; left: 0; height: 2px; background: var(--accent); pointer-events: none; }
 #railTip { position: fixed; right: 70px; background: var(--accent); color: #fff; padding: 4px 10px; border-radius: 8px; font-size: 13px;
   pointer-events: none; display: none; z-index: 30; transform: translateY(-50%); white-space: nowrap; }
+
+/* a folder on this PC is only viewed: nothing to select or transfer */
+body.local footer#bar, body.local .ck, body.local .selc, body.local .done, body.local #onlyNewLbl { display: none; }
+body.local main#main, body.local nav#rail { bottom: 0; }
 
 footer#bar { position: fixed; bottom: 0; left: 0; right: 0; height: 60px; display: flex; align-items: center; justify-content: space-between;
   padding: 0 16px; background: var(--panel); border-top: 1px solid var(--line); z-index: 20; gap: 12px; }

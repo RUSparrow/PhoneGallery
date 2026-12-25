@@ -14,7 +14,8 @@
     <span>PhoneGallery</span>
   </div>
   <div class="device">
-    <select id="devSel" title="Устройство"></select>
+    <select id="devSel" title="Телефон или папка на ПК"></select>
+    <button id="folderBtn" class="ghost" title="Открыть папку с фото на ПК, телефон не нужен">📂<span class="long"> Папка на ПК</span></button>
     <span id="scanInfo" class="muted"></span>
     <button id="rescan" class="ghost" title="Пересканировать">⟳</button>
   </div>
@@ -22,7 +23,7 @@
     <div class="seg" id="kindSeg">
       <button data-k="all" class="on">Все</button><button data-k="image">Фото</button><button data-k="video">Видео</button>
     </div>
-    <label class="chk" title="Только не перенесённые на ПК"><input type="checkbox" id="onlyNew"> <span class="long">Только не перенесённые</span><span class="short">Только новые</span></label>
+    <label class="chk" id="onlyNewLbl" title="Только не перенесённые на ПК"><input type="checkbox" id="onlyNew"> <span class="long">Только не перенесённые</span><span class="short">Только новые</span></label>
     <select id="srcSel" title="Источник"><option value="">Все источники</option></select>
     <input type="range" id="zoom" min="90" max="260" value="150" title="Размер плиток">
     <button id="wifiBtn" class="ghost" title="Приём по Wi-Fi">📶<span class="long"> Wi-Fi</span></button>
@@ -34,6 +35,8 @@
     <div class="big">📱</div>
     <h2>Подключите телефон по USB-кабелю</h2>
     <p>На телефоне в уведомлении «USB» выберите <b>«Передача файлов»</b> (MTP). Телефон должен быть разблокирован.</p>
+    <p>Фото с телефона уже есть на компьютере? Их можно смотреть и без телефона.</p>
+    <p><button id="emptyFolder" class="primary">📂 Открыть папку на ПК</button></p>
     <p class="muted">Или нажмите <b>📶 Wi-Fi</b> вверху, чтобы отправить фото с телефона без кабеля.</p>
   </div>
   <div id="emptyFilter" class="empty hidden">

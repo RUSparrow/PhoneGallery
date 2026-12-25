@@ -122,6 +122,26 @@ pub fn source_of(path: &str, name: &str) -> String {
     r.into()
 }
 
+/// [`source_of`] for a folder on the PC, where files usually lie in 2026/2026-11 and not in the phone's folders.
+pub fn local_source_of(path: &str, name: &str) -> String {
+    static RE: OnceLock<(Regex, Regex)> = OnceLock::new();
+    let (wa, year) = RE.get_or_init(|| {
+        (
+            Regex::new(r"^(img|vid)-[0-9]{8}-wa[0-9]+").unwrap(),
+            Regex::new(r"^(19|20)[0-9]{2}(-[0-9]{2}){0,2}$").unwrap(),
+        )
+    });
+    if wa.is_match(&name.to_lowercase()) {
+        return "WhatsApp".into();
+    }
+    let s = source_of(path, name);
+    if year.is_match(&s) {
+        "Другое".into()
+    } else {
+        s
+    }
+}
+
 /// layout: month | year | day | flat | phone
 pub fn dest_rel_path(name: &str, phone_path: &str, dt: &NaiveDateTime, layout: &str) -> PathBuf {
     let mut p = PathBuf::new();
@@ -159,5 +179,10 @@ mod tests {
         assert_eq!(f("photo.jpg"), None);
         assert_eq!(source_of("Android/media/com.whatsapp/WhatsApp/Media", "x.jpg"), "WhatsApp");
         assert_eq!(source_of("DCIM/Camera", "IMG_1.jpg"), "Камера");
+        assert_eq!(local_source_of("2026/2026-11", "photo.jpg"), "Другое");
+        assert_eq!(local_source_of("2026-11-25", "photo.jpg"), "Другое");
+        assert_eq!(local_source_of("2026/2026-11", "IMG-20261112-WA0006.jpg"), "WhatsApp");
+        assert_eq!(local_source_of("2026/2026-11", "IMG_20261112_101010.jpg"), "Камера");
+        assert_eq!(local_source_of("Отпуск", "photo.jpg"), "Отпуск");
     }
 }

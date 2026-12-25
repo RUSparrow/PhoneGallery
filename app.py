@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import comtypes
 
 import media
+import shellthumb
 import wpd
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -124,6 +125,8 @@ class State:
         self.device = None
         self.device_name = ""
         self.serial = ""
+        self.local = None  # folder on this PC shown instead of a phone
+        self.local_auto = False  # opened by itself at start: a phone may replace it
         self.items = []
         self.scan = {"state": "idle", "folders": 0, "current": "", "error": None, "started": 0}
         self.scan_gen = 0
@@ -144,8 +147,43 @@ def connect(pnp, name):
         S.device = wpd.Device(pnp, name)
         S.device_name = name
         S.serial = serial_from_pnp(pnp)
+        S.local = None
         S.items = []
         S.scan_gen += 1
+    start_scan()
+
+
+def folder_name(path):
+    return os.path.basename(path.rstrip("\\/")) or path
+
+
+def known_folders():
+    """Folders offered for offline viewing: the last opened one and the transfer destination."""
+    out = []
+    for p in (settings.data.get("folder"), settings.data.get("dest")):
+        if p and os.path.isdir(p) and os.path.normcase(p) not in [os.path.normcase(x) for x in out]:
+            out.append(p)
+    return out
+
+
+def open_folder(path, auto=False):
+    """Show a folder of this PC as the gallery, no phone needed."""
+    with T.lock:
+        if T.st.get("state") == "running":
+            raise RuntimeError("Дождитесь конца переноса, потом откройте папку")
+        with S.lock:
+            if S.device:
+                S.device.close()
+            S.device = None
+            S.device_name = folder_name(path)
+            S.serial = ""
+            S.local = path
+            S.local_auto = auto
+            S.items = []
+            S.scan_gen += 1
+    if not auto:
+        settings.data["folder"] = path
+        settings.save()
     start_scan()
 
 
@@ -155,12 +193,66 @@ PRIORITY = ["DCIM", "Pictures", "Movies", "Download", "Documents", "Telegram", "
 
 def start_scan():
     gen = S.scan_gen
-    if S.device is None:
+    if S.device is None and S.local is None:
         # Nothing to scan: never leave the UI showing "scanning" forever.
         S.scan.update(state="idle", folders=0, current="", error=None, started=0)
         return
     S.scan.update(state="scanning", folders=0, current="", error=None, started=time.time())
-    threading.Thread(target=_scan, args=(gen,), daemon=True).start()
+    threading.Thread(target=_scan_local if S.local else _scan, args=(gen,), daemon=True).start()
+
+
+def _scan_local(gen):
+    root = S.local
+    try:
+        if not root or not os.path.isdir(root):
+            raise FileNotFoundError("папка не найдена")
+        stack = [(root, "")]
+        while stack:
+            folder, rel = stack.pop()
+            if S.scan_gen != gen:
+                return
+            S.scan["folders"] += 1
+            S.scan["current"] = rel
+            try:
+                entries = list(os.scandir(folder))
+            except OSError:
+                continue  # no access
+            for e in entries:
+                if e.name.startswith((".", "$")):
+                    continue
+                try:
+                    if e.is_symlink() or getattr(e, "is_junction", bool)():  # Python 3.12+
+                        continue
+                    if e.is_dir():
+                        sub = f"{rel}/{e.name}" if rel else e.name
+                        if sub.lower() not in SKIP_DIRS:
+                            stack.append((e.path, sub))
+                        continue
+                    kind = media.kind_of(e.name)
+                    if not kind:
+                        continue
+                    info = e.stat()
+                    mtime = datetime.datetime.fromtimestamp(max(info.st_mtime, 0))
+                except (OSError, OverflowError, ValueError):
+                    continue
+                if not info.st_size:
+                    continue
+                dt = media.date_from_name(e.name)
+                it = {"oid": "", "file": e.path, "name": e.name, "size": info.st_size, "path": rel, "kind": kind,
+                      "source": media.local_source_of(rel, e.name),
+                      "date": (dt or mtime).replace(microsecond=0).isoformat(),
+                      "dsrc": "name" if dt else "mtime", "copied": True}
+                with S.lock:
+                    if S.scan_gen != gen:
+                        return
+                    it["i"] = len(S.items)
+                    S.items.append(it)
+        if S.scan_gen == gen:
+            S.scan.update(state="done", current="")
+            log(f"folder scan done: {len(S.items)} items in {time.time() - S.scan['started']:.1f}s")
+    except Exception as e:
+        if S.scan_gen == gen:
+            S.scan.update(state="error", error=str(e))
 
 
 def _scan(gen):
@@ -228,6 +320,8 @@ def _visit(dev, oid, info, path, gen, multi=None):
 
 def copied_path(it):
     """Where this item already lives on the PC (ledger or expected destination), else None."""
+    if it.get("file"):  # shown from a folder on this PC
+        return it["file"] if os.path.exists(it["file"]) else None
     p = ledger.data.get(S.serial, {}).get(item_key(it))
     if p and os.path.exists(p):
         return p
@@ -255,13 +349,29 @@ def thumb_cache_path(it):
 _ff_lock = threading.Semaphore(2)
 
 
-def video_thumb_from_file(src, out):
+def local_thumb(it, out):
+    """Thumbnail of a file on this PC: from Windows itself, else from ffmpeg."""
+    tmp = f"{out}.{secrets.token_hex(4)}.jpg"  # never let a half-written file into the cache
+    try:
+        if shellthumb.make_thumb(it["file"], tmp) or video_thumb_from_file(it["file"], tmp, it["kind"] == "video"):
+            os.replace(tmp, out)
+            return True
+    except OSError as e:
+        log("thumbnail error", it["name"], e)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return False
+
+
+def video_thumb_from_file(src, out, seek=True):
     if not FFMPEG:
         return False
     with _ff_lock:
         try:
-            subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-ss", "1", "-i", src, "-frames:v", "1",
-                            "-vf", "scale=320:-2", out], timeout=60, creationflags=0x08000000)
+            if seek:
+                subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-ss", "1", "-i", src, "-frames:v", "1",
+                                "-vf", "scale=320:-2", out], timeout=60, creationflags=0x08000000)
             if not os.path.exists(out) or os.path.getsize(out) == 0:
                 subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", src, "-frames:v", "1",
                                 "-vf", "scale=320:-2", out], timeout=60, creationflags=0x08000000)
@@ -273,6 +383,11 @@ def video_thumb_from_file(src, out):
 def get_thumb(it):
     cp = thumb_cache_path(it)
     if os.path.exists(cp):
+        with open(cp, "rb") as f:
+            return f.read()
+    if it.get("file"):
+        if not local_thumb(it, cp):
+            return None
         with open(cp, "rb") as f:
             return f.read()
     if it["kind"] == "image":
@@ -534,7 +649,7 @@ def list_drives():
     return out
 
 
-def pick_folder(initial):
+def pick_folder(initial, title="Куда сохранять фото и видео"):
     res = {}
 
     def run():
@@ -543,7 +658,7 @@ def pick_folder(initial):
         r = tkinter.Tk()
         r.withdraw()
         r.attributes("-topmost", True)
-        res["path"] = filedialog.askdirectory(initialdir=initial or None, title="Куда сохранять фото и видео")
+        res["path"] = filedialog.askdirectory(initialdir=initial or None, title=title)
         r.destroy()
 
     t = threading.Thread(target=run)
@@ -660,16 +775,20 @@ class Handler(Base):
                 with open(fp, "rb") as f:
                     return self.send_bytes(f.read(), MIME.get(os.path.splitext(fp)[1], "application/octet-stream"), cache=False)
             if p == "/api/devices":
-                devs = [{"pnp": a, "name": b} for a, b in wpd.list_devices()]
+                try:
+                    devs = [{"pnp": a, "name": b} for a, b in wpd.list_devices()]
+                except Exception:
+                    devs = []  # no phone support on this PC: folders still work
                 return self.send_json({"devices": devs, "connected": S.device.pnp_id if S.device else None,
-                                       "name": S.device_name})
+                                       "name": S.device_name, "local": S.local,
+                                       "folders": [{"path": f, "name": folder_name(f)} for f in known_folders()]})
             if p == "/api/state":
                 since = int(q.get("since", ["0"])[0])
                 with S.lock:
                     new = [public_item(it) for it in S.items[since:]]
-                    total = len(S.items)
-                return self.send_json({"scan": S.scan, "since": since, "total": total, "items": new,
-                                       "gen": S.scan_gen, "device": S.device_name, "settings": settings.data,
+                    head = {"scan": dict(S.scan), "since": since, "total": len(S.items), "items": new,
+                            "gen": S.scan_gen, "device": S.device_name, "local": S.local}
+                return self.send_json({**head, "settings": settings.data,
                                        "ffmpeg": bool(FFMPEG)})
             if p == "/api/copied":
                 return self.send_json({"copied": [it["i"] for it in S.items if it.get("copied")]})
@@ -688,6 +807,8 @@ class Handler(Base):
                 local = copied_path(it) or (vcache_ready(it) if it["kind"] == "video" else None)
                 if local:
                     return self.send_file(local, mime_of(it["name"]))
+                if it.get("file"):
+                    return self.send_error(404)  # deleted or moved since the scan
                 if it["kind"] == "video":
                     return self.send_error(409, "prepare first")
                 data = S.device.read_all(it["oid"])
@@ -722,8 +843,18 @@ class Handler(Base):
                 devs = dict(wpd.list_devices())
                 connect(body["pnp"], devs.get(body["pnp"], ""))
                 return self.send_json({"ok": True})
+            if p == "/api/folder":
+                path = body.get("path")
+                if not path:
+                    path = pick_folder((known_folders() or [""])[0], "Папка с фото и видео")
+                    if not path:
+                        return self.send_json({"ok": False})  # dialog cancelled
+                if not os.path.isdir(path):
+                    return self.send_json({"error": "Папка не найдена: " + path}, 400)
+                open_folder(path)
+                return self.send_json({"ok": True, "path": path})
             if p == "/api/rescan":
-                if S.device is None:
+                if S.device is None and S.local is None:
                     return self.send_json({"error": "Телефон не подключён"}, 400)
                 with S.lock:
                     S.items = []
@@ -747,6 +878,8 @@ class Handler(Base):
                         it["copied"] = copied_path(it) is not None
                 return self.send_json({"dest": settings.data.get("dest", "")})
             if p == "/api/transfer":
+                if S.local:
+                    return self.send_json({"error": "Эти файлы уже на ПК. Для переноса выберите телефон."}, 400)
                 dest = body.get("dest") or settings.data.get("dest")
                 if not dest:
                     return self.send_json({"error": "Сначала выберите папку назначения"}, 400)
@@ -912,11 +1045,14 @@ def device_watch():
     """Connect a phone plugged in after start (not only at start) and reopen one that was replugged."""
     com_init()
     gone, failed = False, (None, 0.0)
+    first = True
     while True:
         try:
             devs = wpd.list_devices()
         except Exception:
             devs = None
+        if S.local and not S.local_auto:
+            devs, gone = None, False  # the user is looking at a folder: don't switch away from it
         if devs is not None:
             cur = S.device.pnp_id if S.device else None
             pick = None
@@ -931,6 +1067,13 @@ def device_watch():
                 except Exception as e:
                     log("connect failed", pick[1], e)
                     failed = (pick[0], time.time())
+        if first and S.device is None and S.local is None and known_folders():
+            # started without a phone: show the photos that are already on the PC
+            try:
+                open_folder(known_folders()[0], auto=True)
+            except RuntimeError as e:
+                log("cannot open folder", e)
+        first = False
         time.sleep(3)
 
 
