@@ -166,8 +166,14 @@ pub fn cancel() {
     CANCEL.store(true, Ordering::SeqCst);
 }
 
+const NO_ACCESS: &str = "В папку с программой нельзя записать. Перенесите exe в другую папку, например на рабочий стол.";
+
+fn io_err(e: std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::PermissionDenied { NO_ACCESS.into() } else { e.to_string() }
+}
+
 fn download(asset: &Asset, path: &Path) -> Result<(), String> {
-    let mut f = File::create(path).map_err(|e| e.to_string())?;
+    let mut f = File::create(path).map_err(io_err)?;
     let mut sha = sys::Sha256::new()?;
     let mut done = 0u64;
     get(&asset.url, &mut |ch| {
@@ -256,9 +262,9 @@ fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
 fn swap_and_start(exe: &Path, new: &Path) -> Result<(), String> {
     let old = with_suffix(exe, ".old");
     if old.exists() {
-        fs::remove_file(&old).map_err(|e| e.to_string())?;
+        fs::remove_file(&old).map_err(io_err)?;
     }
-    fs::rename(exe, &old).map_err(|e| e.to_string())?;
+    fs::rename(exe, &old).map_err(io_err)?;
     let r = fs::rename(new, exe).and_then(|()| {
         Command::new(exe)
             .args(std::env::args_os().skip(1).filter(|a| a != "--updated"))
@@ -269,7 +275,7 @@ fn swap_and_start(exe: &Path, new: &Path) -> Result<(), String> {
     if let Err(e) = r {
         let _ = fs::rename(exe, new);
         let _ = fs::rename(&old, exe);
-        return Err(e.to_string());
+        return Err(io_err(e));
     }
     Ok(())
 }

@@ -25,6 +25,9 @@ RECHECK = 6 * 3600
 MAX_SIZE = 200 << 20
 
 
+NO_ACCESS = "В папку с программой нельзя записать. Перенесите exe в другую папку, например на рабочий стол."
+
+
 class Cancelled(Exception):
     pass
 
@@ -99,7 +102,8 @@ class Updater:
                 pass
             if not isinstance(e, Cancelled):
                 self.log("update failed:", e)
-            self.st.update(state="available", error=None if isinstance(e, Cancelled) else str(e))
+            text = NO_ACCESS if isinstance(e, PermissionError) else str(e)
+            self.st.update(state="available", error=None if isinstance(e, Cancelled) else text)
             return
         time.sleep(1)  # let the window read the "restarting" state
         self.log("updated, restarting")
