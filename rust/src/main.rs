@@ -20,6 +20,7 @@ use tiny_http::{Header, Request, Response, Server, StatusCode};
 
 const INDEX_HTML: &str = include_str!("../../static/index.html");
 const APP_JS: &str = include_str!("../../static/app.js");
+const VIEWER_JS: &str = include_str!("../../static/viewer.js");
 const STYLE_CSS: &str = include_str!("../../static/style.css");
 const WIFI_HTML: &str = include_str!("../../static/wifi.html");
 
@@ -1187,6 +1188,7 @@ fn handle_get(path: &str, q: &HashMap<String, String>, range: Option<&str>) -> R
     Ok(match path {
         "/" | "/static/index.html" => bytes_resp(INDEX_HTML.into(), "text/html; charset=utf-8", false),
         "/static/app.js" => bytes_resp(APP_JS.into(), "application/javascript; charset=utf-8", false),
+        "/static/viewer.js" => bytes_resp(VIEWER_JS.into(), "application/javascript; charset=utf-8", false),
         "/static/style.css" => bytes_resp(STYLE_CSS.into(), "text/css; charset=utf-8", false),
         "/static/wifi.html" => bytes_resp(WIFI_HTML.into(), "text/html; charset=utf-8", false),
         "/api/devices" => {
