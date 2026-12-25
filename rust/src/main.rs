@@ -5,6 +5,7 @@
 mod media;
 mod net;
 mod sys;
+mod update;
 mod wpd;
 
 use std::collections::{HashMap, VecDeque};
@@ -22,6 +23,7 @@ use tiny_http::{Header, Request, Response, Server, StatusCode};
 const INDEX_HTML: &str = include_str!("../../static/index.html");
 const APP_JS: &str = include_str!("../../static/app.js");
 const TRASH_JS: &str = include_str!("../../static/trash.js");
+const UPDATE_JS: &str = include_str!("../../static/update.js");
 const VIEWER_JS: &str = include_str!("../../static/viewer.js");
 const STYLE_CSS: &str = include_str!("../../static/style.css");
 const PHONE_APK: &[u8] = include_bytes!("../../static/PhoneGallery.apk");
@@ -1562,6 +1564,8 @@ fn handle_get(path: &str, q: &HashMap<String, String>, range: Option<&str>) -> R
         "/" | "/static/index.html" => bytes_resp(INDEX_HTML.into(), "text/html; charset=utf-8", false),
         "/static/app.js" => bytes_resp(APP_JS.into(), "application/javascript; charset=utf-8", false),
         "/static/trash.js" => bytes_resp(TRASH_JS.into(), "application/javascript; charset=utf-8", false),
+        "/static/update.js" => bytes_resp(UPDATE_JS.into(), "application/javascript; charset=utf-8", false),
+        "/api/update" => json_resp(&update::public(), 200),
         "/static/viewer.js" => bytes_resp(VIEWER_JS.into(), "application/javascript; charset=utf-8", false),
         "/static/style.css" => bytes_resp(STYLE_CSS.into(), "text/css; charset=utf-8", false),
         "/static/wifi.html" => bytes_resp(WIFI_HTML.into(), "text/html; charset=utf-8", false),
@@ -1714,7 +1718,7 @@ fn handle_post(path: &str, body: &Value) -> Result<Resp, String> {
         "/api/settings" => {
             {
                 let mut d = settings().data.lock().unwrap();
-                for k in ["dest", "layout", "thumb", "theme"] {
+                for k in ["dest", "layout", "thumb", "theme", "check_updates"] {
                     if let Some(v) = body.get(k) {
                         d.insert(k.into(), v.clone());
                     }
@@ -1789,6 +1793,14 @@ fn handle_post(path: &str, body: &Value) -> Result<Resp, String> {
         }
         "/api/delete/cancel" => {
             DELETE_CANCEL.store(true, Ordering::SeqCst);
+            json_resp(&json!({"ok": true}), 200)
+        }
+        "/api/update/install" => match update::install(update_busy) {
+            Ok(()) => json_resp(&json!({"ok": true}), 200),
+            Err(e) => json_resp(&json!({"error": e}), 400),
+        },
+        "/api/update/cancel" => {
+            update::cancel();
             json_resp(&json!({"ok": true}), 200)
         }
         "/api/transfer/cancel" => {
@@ -1917,6 +1929,26 @@ fn device_watch() {
     }
 }
 
+/// Something that a restart would break off.
+fn update_busy() -> bool {
+    transfer().lock().unwrap()["state"] == "running" || deleting() || !wifi().lock().unwrap().active.is_empty()
+}
+
+fn updates_enabled() -> bool {
+    settings().data.lock().unwrap().get("check_updates") != Some(&json!(false))
+}
+
+/// Started by an update: the previous version is still closing and holds the port.
+fn wait_for_port() {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port()));
+    for _ in 0..100 {
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_err() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 fn watchdog() {
     loop {
         std::thread::sleep(Duration::from_secs(10));
@@ -1933,6 +1965,10 @@ fn watchdog() {
 fn main() {
     wpd::com_init();
     let url = format!("http://127.0.0.1:{}/", port());
+    let has_arg = |x: &str| std::env::args().any(|a| a == x);
+    if has_arg("--updated") {
+        wait_for_port();
+    }
     let server = match Server::http(("127.0.0.1", port())) {
         Ok(s) => s,
         Err(_) => {
@@ -1944,8 +1980,11 @@ fn main() {
     LAST_UI.store(now_s(), Ordering::Relaxed);
     std::thread::spawn(phone_finder);
     std::thread::spawn(device_watch);
-    if !std::env::args().any(|a| a == "--no-browser") {
-        sys::open_ui(&url, &paths().data);
+    update::start(updates_enabled);
+    if !has_arg("--no-browser") {
+        if !has_arg("--updated") {
+            sys::open_ui(&url, &paths().data); // after an update the window is open already and reloads itself
+        }
         std::thread::spawn(watchdog);
     }
     for req in server.incoming_requests() {

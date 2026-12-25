@@ -510,9 +510,11 @@ async function destModal(thenTransfer = false) {
     <h3 style="margin-top:18px">Как раскладывать</h3>
     <div class="layouts">${Object.entries(LAYOUTS).map(([k, [t, ex]]) => `<label><input type="radio" name="lay" value="${k}" ${k === (st.settings.layout || "month") ? "checked" : ""}> ${t} <code>${ex}</code></label>`).join("")}</div>
     <div class="muted" style="margin-top:8px;font-size:12px">Уже перенесённые файлы (то же имя и размер) пропускаются, повторно ничего не копируется. Дата файла на ПК ставится по дате съёмки.</div>
+    <label class="chk" style="margin-top:12px"><input type="checkbox" id="updChk" ${st.settings.check_updates === false ? "" : "checked"}> Проверять обновления программы</label>
     <div class="row"><button class="ghost" id="destCancel">Отмена</button><button class="primary" id="destOk">${thenTransfer ? "Сохранить и перенести" : "Сохранить"}</button></div>`);
   document.querySelectorAll(".drive").forEach(el => el.onclick = () => { $("#destIn").value = el.dataset.root + "Фото с телефона"; });
   $("#destPick").onclick = async () => { const r = await api("/api/pickfolder", {}); if (r.dest) $("#destIn").value = r.dest; };
+  $("#updChk").onchange = async (e) => { st.settings = await api("/api/settings", { check_updates: e.target.checked }); };
   $("#destCancel").onclick = closeModal;
   $("#destOk").onclick = async () => {
     const dest = $("#destIn").value.trim();

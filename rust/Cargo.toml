@@ -1,6 +1,6 @@
 [package]
 name = "phonegallery"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Browse a phone's photos/videos like a gallery and copy them to a disk (Rust build)"
 
@@ -35,6 +35,8 @@ features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_Networking_WinHttp",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Threading",
 ]

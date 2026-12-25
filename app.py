@@ -27,6 +27,7 @@ import media
 import netphone
 import recycle
 import shellthumb
+import updater
 import wpd
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -39,6 +40,7 @@ for _d in (DATA_DIR, THUMB_DIR, VCACHE_DIR):
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 LEDGER_FILE = os.path.join(DATA_DIR, "ledger.json")
 
+VERSION = "0.5.0"  # the same as in rust/Cargo.toml
 PORT = int(os.environ.get("PHONEGALLERY_PORT", "8765"))
 WIFI_PORT = PORT + 1
 
@@ -974,6 +976,8 @@ class Handler(Base):
                     return self.send_error(404)
                 with open(fp, "rb") as f:
                     return self.send_bytes(f.read(), MIME.get(os.path.splitext(fp)[1], "application/octet-stream"), cache=False)
+            if p == "/api/update":
+                return self.send_json(U.public())
             if p == "/api/devices":
                 try:
                     devs = [{"pnp": a, "name": b} for a, b in wpd.list_devices()]
@@ -1088,7 +1092,7 @@ class Handler(Base):
                 start_scan()
                 return self.send_json({"ok": True})
             if p == "/api/settings":
-                for k in ("dest", "layout", "thumb", "theme"):
+                for k in ("dest", "layout", "thumb", "theme", "check_updates"):
                     if k in body:
                         settings.data[k] = body[k]
                 settings.save()
@@ -1133,6 +1137,15 @@ class Handler(Base):
                 return self.send_json({"not_on_pc": sum(not has_full_copy(it) for it in its)})
             if p == "/api/delete/cancel":
                 D.cancel = True
+                return self.send_json({"ok": True})
+            if p == "/api/update/install":
+                try:
+                    U.install()
+                except RuntimeError as e:
+                    return self.send_json({"error": str(e)}, 400)
+                return self.send_json({"ok": True})
+            if p == "/api/update/cancel":
+                U.cancel()
                 return self.send_json({"ok": True})
             if p == "/api/transfer/cancel":
                 T.cancel = True
@@ -1355,9 +1368,26 @@ def watchdog(srv):
             os._exit(0)
 
 
+def wait_for_port():
+    """Started by an update: the previous version is still closing and holds the port."""
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", PORT), timeout=0.3).close()
+        except OSError:
+            return
+        time.sleep(0.2)
+
+
+# a restart would break off a transfer, a deletion or a file coming over Wi-Fi
+U = updater.Updater(VERSION, lambda: settings.data.get("check_updates", True) is not False,
+                    lambda: busy() or bool(W.active), log)
+
+
 def main():
     com_init()
     url = f"http://127.0.0.1:{PORT}/"
+    if "--updated" in sys.argv:
+        wait_for_port()
     try:
         srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     except OSError:
@@ -1367,8 +1397,10 @@ def main():
     log("PhoneGallery on", url, "ffmpeg:", FFMPEG or "not found")
     threading.Thread(target=phone_finder, daemon=True).start()
     threading.Thread(target=device_watch, daemon=True).start()
+    U.start()
     if "--no-browser" not in sys.argv:
-        open_ui(url)
+        if "--updated" not in sys.argv:
+            open_ui(url)  # after an update the window is open already and reloads itself
         threading.Thread(target=watchdog, args=(srv,), daemon=True).start()
     try:
         srv.serve_forever()

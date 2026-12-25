@@ -187,3 +187,4 @@ body.trash #trashBtn { background: var(--panel2); }
 body.trash #goBtn, body.trash #destBtn, body.trash #selNew, body.trash #onlyNewLbl { display: none; }
 body.trash .mhead { top: 58px; }
 #dErr { color: var(--err); font-size: 12px; max-height: 160px; overflow: auto; margin-top: 6px; }
+button.upd { background: #ff8a3d; border-color: #ff8a3d; color: #1a1005; font-weight: 600; }
