@@ -28,7 +28,7 @@ header#top { position: fixed; top: 0; left: 0; right: 0; height: 56px; display: 
 .filters { margin-left: auto; display: flex; align-items: center; gap: 12px; flex: none; }
 .filters .short { display: none; }
 #srcSel { max-width: 200px; }
-@media (max-width: 1280px) {
+@media (max-width: 1480px) {
   header#top { gap: 12px; padding: 0 12px; }
   .brand span { display: none; }
   .device select { max-width: 160px; }
@@ -94,8 +94,8 @@ nav#rail .pos { position: absolute; right: 0; left: 0; height: 2px; background: 
   pointer-events: none; display: none; z-index: 30; transform: translateY(-50%); white-space: nowrap; }
 
 /* a folder on this PC is only viewed: nothing to select or transfer */
-body.local footer#bar, body.local .ck, body.local .selc, body.local .done, body.local #onlyNewLbl { display: none; }
-body.local main#main, body.local nav#rail { bottom: 0; }
+body.local:not(.selecting) footer#bar, body.local #goBtn, body.local #destBtn, body.local #selNew, body.local .done, body.local #onlyNewLbl { display: none; }
+body.local:not(.selecting) main#main, body.local:not(.selecting) nav#rail { bottom: 0; }
 
 footer#bar { position: fixed; bottom: 0; left: 0; right: 0; height: 60px; display: flex; align-items: center; justify-content: space-between;
   padding: 0 16px; background: var(--panel); border-top: 1px solid var(--line); z-index: 20; gap: 12px; }
@@ -143,3 +143,15 @@ footer .sel, footer .dest { display: flex; align-items: center; gap: 10px; min-w
 .toast { position: fixed; left: 50%; bottom: 76px; transform: translateX(-50%); background: var(--panel2); border: 1px solid var(--line);
   padding: 10px 16px; border-radius: 10px; z-index: 70; box-shadow: 0 8px 24px rgba(0,0,0,.4); }
 .toast.err { border-color: var(--err); }
+
+button.danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 55%, transparent); }
+button.danger:hover { border-color: var(--err); }
+.warn { color: #ffb84d; }
+#trashHead { position: sticky; top: 0; z-index: 6; display: flex; align-items: center; gap: 14px; padding: 12px 0; background: var(--bg); }
+#trashHead > div { flex: 1; min-width: 0; }
+#trashHead button { flex: none; }
+#trashN { color: var(--muted); }
+body.trash #trashBtn { background: var(--panel2); }
+body.trash #goBtn, body.trash #destBtn, body.trash #selNew, body.trash #onlyNewLbl { display: none; }
+body.trash .mhead { top: 58px; }
+#dErr { color: var(--err); font-size: 12px; max-height: 160px; overflow: auto; margin-top: 6px; }

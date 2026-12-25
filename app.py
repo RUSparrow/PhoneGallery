@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import comtypes
 
 import media
+import recycle
 import shellthumb
 import wpd
 
@@ -169,8 +170,8 @@ def known_folders():
 def open_folder(path, auto=False):
     """Show a folder of this PC as the gallery, no phone needed."""
     with T.lock:
-        if T.st.get("state") == "running":
-            raise RuntimeError("Дождитесь конца переноса, потом откройте папку")
+        if busy():
+            raise RuntimeError("Дождитесь конца переноса или удаления, потом откройте папку")
         with S.lock:
             if S.device:
                 S.device.close()
@@ -296,8 +297,12 @@ def _visit(dev, oid, info, path, gen, multi=None):
                 continue
             _visit(dev, c, ci, sub, gen)
         return
+    file_name = name
+    trashed = media.untrashed_name(name)
+    if trashed:
+        name = trashed  # in the phone's trash: listed there under its own name
     if name.startswith(".") or not info["size"]:
-        return  # .trashed-*, .pending-*, empty
+        return  # .pending-*, hidden, empty
     kind = media.kind_of(name, info["ctype"] == wpd.CT_IMAGE, info["ctype"] == wpd.CT_VIDEO)
     if not kind:
         return
@@ -309,6 +314,7 @@ def _visit(dev, oid, info, path, gen, multi=None):
     it = {
         "oid": oid, "name": name, "size": info["size"], "path": path, "kind": kind,
         "source": media.source_of(path, name), "date": dt.replace(microsecond=0).isoformat(), "dsrc": dsrc,
+        "file_name": file_name, "trashed": bool(trashed),
     }
     with S.lock:
         if S.scan_gen != gen:
@@ -337,7 +343,14 @@ def copied_path(it):
 
 
 def public_item(it):
-    return {k: it[k] for k in ("i", "name", "size", "path", "kind", "source", "date", "dsrc", "copied")}
+    out = {k: it[k] for k in ("i", "name", "size", "path", "kind", "source", "date", "dsrc", "copied")}
+    out.update({k: True for k in ("trashed", "deleted") if it.get(k)})
+    return out
+
+
+def hidden(it):
+    """Not in the gallery any more: in the phone's trash or deleted."""
+    return it.get("trashed") or it.get("deleted")
 
 
 # ---------------------------------------------------------------- thumbnails / preview
@@ -464,6 +477,11 @@ class Transfer:
 
 
 T = Transfer()
+D = Transfer()  # the same kind of background job: deleting files. Started under T.lock.
+
+
+def busy():
+    return "running" in (T.st["state"], D.st["state"])
 
 
 def unique_target(target):
@@ -477,8 +495,8 @@ def unique_target(target):
 
 def start_transfer(ids, dest, layout):
     with T.lock:
-        if T.st.get("state") == "running":
-            raise RuntimeError("Перенос уже идёт")
+        if busy():
+            raise RuntimeError("Дождитесь конца удаления" if D.st["state"] == "running" else "Перенос уже идёт")
         items = [S.items[i] for i in ids if 0 <= i < len(S.items)]
         need = sum(it["size"] for it in items if not copied_path(it))
         os.makedirs(dest, exist_ok=True)
@@ -578,6 +596,90 @@ def _transfer(items, dest, layout):
     st["current"] = ""
     st["finished"] = time.time()
     log("transfer", st["state"], st["copied"], "copied", st["skipped"], "skipped", len(st["errors"]), "errors")
+
+
+# ---------------------------------------------------------------- deleting
+def start_delete(ids, gen, mode):
+    """mode: "trash" (phone's trash or Windows Recycle Bin), "forever", "restore" (from the phone's trash)."""
+    with T.lock:
+        if busy():
+            raise RuntimeError("Дождитесь конца переноса или удаления")
+        with S.lock:
+            # numbers from an old list would point at other files
+            if gen != S.scan_gen or S.scan["state"] == "scanning":
+                raise RuntimeError("Список файлов обновляется. Дождитесь конца сканирования и выберите заново.")
+            items = [S.items[i] for i in ids]
+            dev, local = S.device, S.local
+        if mode == "restore" and local:
+            raise RuntimeError("Файлы с ПК восстанавливаются из корзины Windows")
+        if any(it.get("deleted") or bool(it.get("trashed")) != (mode == "restore")
+               and not (mode == "forever" and it.get("trashed")) for it in items):
+            raise RuntimeError("Часть файлов уже удалена. Обновите список (⟳) и выберите заново.")
+        D.cancel = False
+        D.st = {"state": "running", "mode": mode, "gen": gen, "total": len(items), "done": 0, "ids": [],
+                "current": "", "errors": [], "started": time.time()}
+    threading.Thread(target=_delete, args=(items, dev, gen, mode), daemon=True).start()
+
+
+def _delete(items, dev, gen, mode):
+    com_init()
+    st = D.st
+    for it in items:
+        if D.cancel or S.scan_gen != gen:
+            break
+        st["current"] = it["name"]
+        try:
+            if it.get("file"):
+                delete_local(it, mode)
+            else:
+                delete_on_phone(dev, it, mode)
+            with S.lock:
+                if mode == "forever" or it.get("file"):
+                    it["deleted"] = True
+                else:
+                    it["trashed"] = mode == "trash"
+            st["ids"].append(it["i"])
+        except Exception as e:
+            st["errors"].append({"name": it["name"], "error": str(e)})
+            log("delete error", mode, it["name"], e)
+        st["done"] += 1
+    st.update(current="", finished=time.time(), state="done" if st["done"] == st["total"] else "cancelled")
+    log("delete", mode, st["state"], len(st["ids"]), "done", len(st["errors"]), "errors")
+
+
+def has_full_copy(it):
+    p = copied_path(it)
+    try:
+        return bool(p) and os.path.getsize(p) == it["size"]
+    except OSError:
+        return False
+
+
+def delete_local(it, mode):
+    # the file may have been replaced since the scan: only delete the one the user saw
+    if not os.path.isfile(it["file"]):
+        raise OSError("файла уже нет в папке")
+    if os.path.getsize(it["file"]) != it["size"]:
+        raise OSError("файл изменился после сканирования, обновите список")
+    if mode == "forever":
+        os.remove(it["file"])
+    else:
+        recycle.recycle(it["file"])
+
+
+def delete_on_phone(dev, it, mode):
+    try:
+        info = dev.info(it["oid"])
+    except Exception:
+        raise OSError("файл не найден на телефоне, обновите список")
+    if info["name"] != it["file_name"] or info["size"] != it["size"]:
+        raise OSError("файл изменился после сканирования, обновите список")
+    if mode == "forever":
+        dev.delete(it["oid"])
+        return
+    name = media.trashed_name(it["name"], time.time()) if mode == "trash" else it["name"]
+    dev.rename(it["oid"], name)
+    it["file_name"] = name
 
 
 # ---------------------------------------------------------------- Wi-Fi receive
@@ -754,6 +856,13 @@ def mime_of(name):
 
 
 class Handler(Base):
+    def _own_page(self):
+        """Requests that change something are only taken from this program's window. Otherwise any site opened
+        in a browser on this PC could post to 127.0.0.1 and delete files."""
+        hosts = (f"127.0.0.1:{PORT}", f"localhost:{PORT}")
+        origin = self.headers.get("Origin")
+        return self.headers.get("Host") in hosts and (origin is None or origin in [f"http://{h}" for h in hosts])
+
     def _item(self, q):
         i = int(q.get("i", ["-1"])[0])
         if 0 <= i < len(S.items):
@@ -819,6 +928,8 @@ class Handler(Base):
                 return self.send_json(VPREP.get(it["i"], {}))
             if p == "/api/transfer":
                 return self.send_json(T.st)
+            if p == "/api/delete":
+                return self.send_json(D.st)
             if p == "/api/drives":
                 return self.send_json({"drives": list_drives()})
             if p == "/api/wifi":
@@ -837,6 +948,9 @@ class Handler(Base):
     def do_POST(self):
         com_init()
         p = urllib.parse.urlparse(self.path).path
+        if not self._own_page():
+            self.close_connection = True
+            return self.send_error(403)
         try:
             body = self.read_json()
             if p == "/api/connect":
@@ -856,6 +970,8 @@ class Handler(Base):
             if p == "/api/rescan":
                 if S.device is None and S.local is None:
                     return self.send_json({"error": "Телефон не подключён"}, 400)
+                if D.st["state"] == "running":
+                    return self.send_json({"error": "Дождитесь конца удаления"}, 400)
                 with S.lock:
                     S.items = []
                     S.scan_gen += 1
@@ -884,14 +1000,35 @@ class Handler(Base):
                 if not dest:
                     return self.send_json({"error": "Сначала выберите папку назначения"}, 400)
                 raw = body.get("ids") or []
-                ids = [i for i in raw if type(i) is int and 0 <= i < len(S.items)]
+                ids = [i for i in raw if type(i) is int and 0 <= i < len(S.items) and not hidden(S.items[i])]
                 msg = bad_ids_error(len(raw), len(ids))
                 if msg:
                     return self.send_json({"error": msg}, 400)
                 start_transfer(ids, dest, body.get("layout") or settings.data.get("layout", "month"))
                 return self.send_json({"ok": True})
+            if p == "/api/delete":
+                raw = body.get("ids") or []
+                ids = sorted({i for i in raw if type(i) is int and 0 <= i < len(S.items)})
+                msg = bad_ids_error(len(raw), len(ids))
+                if msg or body.get("mode") not in ("trash", "forever", "restore"):
+                    return self.send_json({"error": msg or "Неизвестное действие"}, 400)
+                try:
+                    start_delete(ids, body.get("gen"), body["mode"])
+                except RuntimeError as e:
+                    return self.send_json({"error": str(e)}, 409)
+                return self.send_json({"ok": True})
+            if p == "/api/delete/check":
+                # checked on the disk right now: the "copied" marks are as old as the scan
+                its = [S.items[i] for i in body.get("ids") or [] if type(i) is int and 0 <= i < len(S.items)]
+                return self.send_json({"not_on_pc": sum(not has_full_copy(it) for it in its)})
+            if p == "/api/delete/cancel":
+                D.cancel = True
+                return self.send_json({"ok": True})
             if p == "/api/transfer/cancel":
                 T.cancel = True
+                return self.send_json({"ok": True})
+            if p == "/api/open" and body.get("recycle_bin"):
+                subprocess.Popen(["explorer", "shell:RecycleBinFolder"])
                 return self.send_json({"ok": True})
             if p == "/api/open":
                 target = body.get("path") or settings.data.get("dest")
@@ -1056,7 +1193,7 @@ def device_watch():
         if devs is not None:
             cur = S.device.pnp_id if S.device else None
             pick = None
-            if T.st.get("state") != "running":
+            if not busy():
                 pick, gone = watch_pick(devs, cur, gone)
             # a phone that refused to open (locked, still asking about USB mode) is retried every 15 s
             if pick and not (failed[0] == pick[0] and time.time() - failed[1] < 15):
@@ -1081,8 +1218,7 @@ def watchdog(srv):
     """Exit when the UI window has been closed for a while and nothing is running."""
     while True:
         time.sleep(10)
-        busy = T.st.get("state") == "running" or W.server is not None
-        if busy:
+        if busy() or W.server is not None:
             LAST_UI[0] = time.time()
         elif time.time() - LAST_UI[0] > 60:
             log("UI closed, exiting")

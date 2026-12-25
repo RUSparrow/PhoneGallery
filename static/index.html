@@ -26,6 +26,7 @@
     <label class="chk" id="onlyNewLbl" title="Только не перенесённые на ПК"><input type="checkbox" id="onlyNew"> <span class="long">Только не перенесённые</span><span class="short">Только новые</span></label>
     <select id="srcSel" title="Источник"><option value="">Все источники</option></select>
     <input type="range" id="zoom" min="90" max="260" value="150" title="Размер плиток">
+    <button id="trashBtn" class="ghost" title="Корзина">🗑<span class="long"> Корзина</span><span id="trashN"></span></button>
     <button id="wifiBtn" class="ghost" title="Приём по Wi-Fi">📶<span class="long"> Wi-Fi</span></button>
   </div>
 </header>
@@ -44,6 +45,11 @@
     <h2></h2>
     <p></p>
   </div>
+  <div id="trashHead" class="hidden">
+    <button id="trashBack">← К галерее</button>
+    <div><b>Корзина телефона</b> <span id="trashInfo" class="muted"></span></div>
+    <button id="trashEmpty" class="danger">Очистить корзину</button>
+  </div>
   <div id="gallery"></div>
 </main>
 <nav id="rail"></nav>
@@ -54,6 +60,8 @@
     <span id="selInfo">Ничего не выбрано</span>
     <button id="selNew" class="ghost">Выбрать все новые</button>
     <button id="selClear" class="ghost">Снять выбор</button>
+    <button id="restoreBtn" class="hidden">Восстановить</button>
+    <button id="delBtn" class="danger hidden" title="Удалить (Delete)">🗑 Удалить…</button>
   </div>
   <div class="dest">
     <button id="destBtn" class="ghost" title="Папка назначения">📁 <span id="destTxt">Выбрать папку…</span></button>
@@ -71,6 +79,14 @@
   <div class="xbtns"><button id="xCancel" class="ghost">Остановить</button><button id="xOpen" class="ghost hidden">Открыть папку</button></div>
 </div>
 
+<div id="dpan" class="panel hidden">
+  <div class="xhead"><b id="dTitle"></b><button id="dClose" class="ghost">✕</button></div>
+  <div class="prog"><div id="dBar"></div></div>
+  <div id="dStats" class="muted ell"></div>
+  <div id="dErr"></div>
+  <div class="xbtns"><button id="dCancel" class="ghost">Остановить</button></div>
+</div>
+
 <div id="lb" class="hidden">
   <button class="lbx" id="lbClose">✕</button>
   <button class="lbn" id="lbPrev">‹</button>
@@ -82,5 +98,6 @@
 <div id="modal" class="hidden"><div class="mbox" id="mbox"></div></div>
 
 <script src="/static/app.js"></script>
+<script src="/static/trash.js"></script>
 </body>
 </html>
