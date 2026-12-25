@@ -72,15 +72,25 @@
 </div>
 
 <div id="lb" class="hidden">
-  <button class="lbx" id="lbClose">✕</button>
-  <button class="lbn" id="lbPrev">‹</button>
-  <div id="lbStage"></div>
-  <button class="lbn r" id="lbNext">›</button>
-  <div id="lbInfo"></div>
+  <div id="lbStage"><div id="lbNote" class="hidden"></div></div>
+  <button class="lbn" id="lbPrev" title="Предыдущее (←)">‹</button>
+  <button class="lbn r" id="lbNext" title="Следующее (→)">›</button>
+  <div id="lbTools">
+    <button id="lbOut" title="Уменьшить (−)">−</button>
+    <button id="lbPct" title="Во весь размер или целиком (двойной клик по фото)">…</button>
+    <button id="lbIn" title="Увеличить (+)">+</button>
+    <button id="lbFull" title="На весь экран (F)">⛶</button>
+    <button id="lbClose" title="Закрыть (Esc)">✕</button>
+  </div>
+  <div id="lbBottom">
+    <div id="lbStrip"></div>
+    <div id="lbInfo"></div>
+  </div>
 </div>
 
 <div id="modal" class="hidden"><div class="mbox" id="mbox"></div></div>
 
+<script src="/static/viewer.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>
