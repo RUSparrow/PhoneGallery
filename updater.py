@@ -18,7 +18,7 @@ import time
 import urllib.parse
 import urllib.request
 
-REPO = "RUSparrow/PhoneGallery-releases"
+REPO = "RUSparrow/PhoneGallery"
 ASSET = "PhoneGallery.exe"
 FIRST_CHECK = 8
 RECHECK = 6 * 3600

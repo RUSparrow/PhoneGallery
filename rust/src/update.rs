@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use crate::{log, sys};
 
-const REPO: &str = "RUSparrow/PhoneGallery-releases";
+const REPO: &str = "RUSparrow/PhoneGallery";
 const ASSET: &str = "PhoneGallery-Rust.exe";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const FIRST_CHECK: Duration = Duration::from_secs(8);
