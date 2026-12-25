@@ -1028,10 +1028,16 @@ def open_ui(url):
         webbrowser.open(url)
 
 
+def is_phone(pnp):
+    """A phone on the cable. Memory sticks and card reader slots are listed by WPD too, as
+    \\\\?\\swd#wpdbusenum#_??_usbstor#..., even when the slot is empty."""
+    return pnp.lower().startswith("\\\\?\\usb#")
+
+
 def watch_pick(devs, cur, gone):
     """What the device watcher should connect to: (pnp, name) or None, and the new `gone` flag.
     `cur` is the connected device's PnP id, `gone` whether it has been missing since the last connect."""
-    usb = next(((p, n) for p, n in devs if "usb" in p.lower()), None)
+    usb = next(((p, n) for p, n in devs if is_phone(p)), None)
     if cur is None:
         return usb, gone
     d = next(((p, n) for p, n in devs if p == cur), None)

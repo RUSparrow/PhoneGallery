@@ -1384,10 +1384,16 @@ fn handle_post(path: &str, body: &Value) -> Result<Resp, String> {
 }
 
 // ---------------------------------------------------------------- main
+/// A phone on the cable. Memory sticks and card reader slots are listed by WPD too, as
+/// `\\?\swd#wpdbusenum#_??_usbstor#...`, even when the slot is empty.
+fn is_phone(pnp: &str) -> bool {
+    pnp.to_lowercase().starts_with(r"\\?\usb#")
+}
+
 /// What the device watcher should connect to, given the devices Windows sees now.
 /// `cur` is the connected device's PnP id, `gone` whether it has been missing since the last connect.
 fn watch_pick(devs: &[(String, String)], cur: Option<&str>, gone: &mut bool) -> Option<(String, String)> {
-    let usb = || devs.iter().find(|(p, _)| p.to_lowercase().contains("usb")).cloned();
+    let usb = || devs.iter().find(|(p, _)| is_phone(p)).cloned();
     match cur {
         None => usb(),
         Some(c) => match devs.iter().find(|(p, _)| p == c) {
@@ -1526,7 +1532,11 @@ mod tests {
     fn watcher() {
         let usb = ("\\\\?\\usb#vid_2a70&pid_f003#abc#{6ac27878}".to_string(), "OnePlus 8T".to_string());
         let other = ("\\\\?\\swd#wpdbusenum#e".to_string(), "Photos".to_string());
+        let reader = (r"\\?\swd#wpdbusenum#_??_usbstor#disk&ven_generic#1#{6ac27878}".to_string(), "F:\\".to_string());
         let mut gone = false;
+        // an empty card reader slot is not a phone, even when listed first
+        assert_eq!(watch_pick(&[reader.clone()], None, &mut gone), None);
+        assert_eq!(watch_pick(&[reader.clone(), usb.clone()], None, &mut gone), Some(usb.clone()));
         // nothing connected, phone plugged in later
         assert_eq!(watch_pick(&[other.clone()], None, &mut gone), None);
         assert_eq!(watch_pick(&[other.clone(), usb.clone()], None, &mut gone), Some(usb.clone()));
