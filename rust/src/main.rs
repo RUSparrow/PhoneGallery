@@ -1142,6 +1142,7 @@ fn mime_of(name: &str) -> &'static str {
         "webp" => "image/webp",
         "heic" => "image/heic",
         "heif" => "image/heif",
+        "avif" => "image/avif",
         "bmp" => "image/bmp",
         "mp4" | "m4v" => "video/mp4",
         "mov" => "video/quicktime",
