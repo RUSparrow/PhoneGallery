@@ -162,8 +162,9 @@ class NetPhone:
         return _request(p["host"], p["port"], method, path, query, self.key, headers)
 
     def files(self):
-        """("dir", path) while the phone walks its folders, ("file", id, size, mtime in ms) for each photo and video."""
-        r = self._call("GET", "/list")
+        """("dir", path) while the phone walks its folders, ("file", id, size, mtime in ms) for each photo and video,
+        the ones in the Android trash too."""
+        r = self._call("GET", "/list", {"trashed": 1})
         try:
             for line in r:
                 d = json.loads(line)
@@ -182,6 +183,16 @@ class NetPhone:
     def open_range(self, oid, rng=None):
         """The phone's HTTP response with the file or a part of it; close resp.conn afterwards."""
         return self._call("GET", "/file", {"id": oid}, {"Range": rng} if rng else None)
+
+    def change(self, oid, size, mode):
+        """mode: trash, restore or forever. Returns the new id, None when the file is gone for good."""
+        r = self._call("POST", "/change", {"id": oid, "size": size, "mode": mode})
+        try:
+            return json.loads(r.read())["id"]
+        except (OSError, http.client.HTTPException, ValueError, KeyError) as e:
+            raise PhoneError("связь с телефоном прервалась, обновите список") from e
+        finally:
+            r.conn.close()
 
     def read_chunks(self, obj_id, thumb=False, chunk=None):
         r = self._call("GET", "/thumb" if thumb else "/file", {"id": obj_id})

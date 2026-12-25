@@ -5,12 +5,12 @@ use std::cell::Cell;
 use std::sync::Mutex;
 
 use chrono::NaiveDateTime;
-use windows::core::{GUID, HSTRING, PWSTR};
+use windows::core::{Interface, GUID, HSTRING, PROPVARIANT, PWSTR};
 use windows::Win32::Devices::PortableDevices::*;
-use windows::Win32::Foundation::FILETIME;
-use windows::Win32::System::Com::StructuredStorage::PropVariantToFileTime;
+use windows::Win32::Foundation::{FILETIME, S_OK};
+use windows::Win32::System::Com::StructuredStorage::{PropVariantChangeType, PropVariantToFileTime, PROPVAR_CHANGE_FLAGS};
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Variant::PSTF_UTC;
+use windows::Win32::System::Variant::{PSTF_UTC, VT_LPWSTR};
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
 thread_local! { static COM: Cell<bool> = const { Cell::new(false) }; }
@@ -207,6 +207,48 @@ impl Device {
             let modified = date(&vals, &K_MODIFIED).or_else(|| date(&vals, &K_CREATED));
             Ok(Info { name, size, ctype, modified })
         }
+    }
+
+    /// Rename a file on the phone; the object id stays the same.
+    pub fn rename(&self, obj: &str, name: &str) -> Res<()> {
+        {
+            let g = self.inner.lock().unwrap();
+            unsafe {
+                let vals: IPortableDeviceValues =
+                    CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER).map_err(e)?;
+                vals.SetStringValue(&K_ORIG_NAME, &HSTRING::from(name)).map_err(e)?;
+                g.props.SetValues(&HSTRING::from(obj), &vals).map_err(e)?;
+            }
+        }
+        // a refused property is reported inside the results, not as an error: ask the phone what it has now
+        if self.info(obj)?.name != name {
+            return Err("телефон не дал переименовать файл".into());
+        }
+        Ok(())
+    }
+
+    /// Delete a file on the phone for good (MTP itself has no trash).
+    pub fn delete(&self, obj: &str) -> Res<()> {
+        let g = self.inner.lock().unwrap();
+        unsafe {
+            let ids: IPortableDevicePropVariantCollection =
+                CoCreateInstance(&PortableDevicePropVariantCollection, None, CLSCTX_INPROC_SERVER).map_err(e)?;
+            // PROPVARIANT::from(&str) makes a BSTR, WPD only takes LPWSTR
+            let mut id = PROPVARIANT::default();
+            PropVariantChangeType(&mut id, &PROPVARIANT::from(obj), PROPVAR_CHANGE_FLAGS(0), VT_LPWSTR).map_err(e)?;
+            ids.Add(&id).map_err(e)?;
+            // through the vtable: S_FALSE (some objects were not deleted) would look like success otherwise
+            let hr = (Interface::vtable(&g.content).Delete)(
+                Interface::as_raw(&g.content),
+                PORTABLE_DEVICE_DELETE_NO_RECURSION.0 as u32,
+                Interface::as_raw(&ids),
+                std::ptr::null_mut(),
+            );
+            if hr != S_OK {
+                return Err(if hr.is_err() { hr.message().to_string() } else { "телефон не дал удалить файл".into() });
+            }
+        }
+        Ok(())
     }
 
     pub fn open_stream(&self, obj: &str, thumb: bool) -> Res<Stream<'_>> {

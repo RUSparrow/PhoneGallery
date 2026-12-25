@@ -37,7 +37,7 @@ import java.util.concurrent.TimeUnit;
  * GET  /list[?trashed=1]           one JSON object per line: {"dir"} while walking, {"id","s","m"} per file, {"end"}
  * GET  /thumb?id=                  JPEG, or 204
  * GET  /file?id=                   the file, supports Range
- * POST /change?id=&mode=           trash | restore | forever
+ * POST /change?id=&size=&mode=     trash | restore | forever; answers with the new id, null when deleted for good
  * </pre>
  * Everything but /hello and /pair needs "Authorization: Bearer <key>".
  */
@@ -274,7 +274,7 @@ final class Server {
             file(host.files().find(q.get("id")), headers.get("range"), out);
         } else if (post && path.equals("/change")) {
             try {
-                String id = host.files().change(q.get("id"), q.get("mode"));
+                String id = host.files().change(q.get("id"), q.get("mode"), q.get("size"));
                 json(out, 200, "{\"ok\":true,\"id\":" + (id == null ? "null" : json(id)) + "}");
             } catch (IOException e) {
                 error(out, 409, e.getMessage());

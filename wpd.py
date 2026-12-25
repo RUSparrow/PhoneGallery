@@ -168,6 +168,32 @@ class Device:
             return None
         return None
 
+    # ---- changes -----------------------------------------------------
+    def rename(self, obj_id, name):
+        """Rename a file on the phone; the object id stays the same."""
+        vals = cc.CreateObject(types.PortableDeviceValues, interface=api.IPortableDeviceValues)
+        vals.SetStringValue(byref(TK["orig_name"]), name)
+        with self.lock:
+            self.props.SetValues(obj_id, vals)
+        # a refused property is reported inside the results, not as an error: ask the phone what it has now
+        if self.info(obj_id)["name"] != name:
+            raise OSError("телефон не дал переименовать файл")
+
+    def delete(self, obj_id):
+        """Delete a file on the phone for good (MTP itself has no trash)."""
+        ids = cc.CreateObject(types.PortableDevicePropVariantCollection,
+                              interface=api.IPortableDevicePropVariantCollection)
+        add = ids._IPortableDevicePropVariantCollection__com_Add
+        pv = add.argtypes[0]._type_()
+        pv.vt = VT_LPWSTR
+        getattr(pv, pv._fields_[4][0]).pwszVal = obj_id
+        add(byref(pv))
+        with self.lock:
+            # S_FALSE (some objects were not deleted) is not raised by comtypes
+            hr = self.content._IPortableDeviceContent__com_Delete(0, ids, None)
+        if hr:
+            raise OSError("телефон не дал удалить файл")
+
     # ---- data ----------------------------------------------------------
     def open_stream(self, obj_id, thumb=False):
         with self.lock:

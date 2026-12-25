@@ -249,13 +249,23 @@ impl Phone {
     }
 
     fn get(&self, path: &str, q: &[(&str, &str)], range: Option<&str>) -> Res<Answer> {
-        let f = get(&self.id).filter(|_| !self.closed.load(Ordering::Relaxed)).ok_or(NO_LINK)?; // the address may change while connected
-        request(f.addr, "GET", path, q, Some(&self.key), range, TIMEOUT)
+        self.call("GET", path, q, range)
     }
 
-    /// Folders while the phone walks them, then each photo and video. `each` returns false to stop.
+    fn call(&self, method: &str, path: &str, q: &[(&str, &str)], range: Option<&str>) -> Res<Answer> {
+        let f = get(&self.id).filter(|_| !self.closed.load(Ordering::Relaxed)).ok_or(NO_LINK)?; // the address may change while connected
+        request(f.addr, method, path, q, Some(&self.key), range, TIMEOUT)
+    }
+
+    /// `mode`: trash, restore or forever. Returns the new id, None when the file is gone for good.
+    pub fn change(&self, oid: &str, size: u64, mode: &str) -> Res<Option<String>> {
+        let v = self.call("POST", "/change", &[("id", oid), ("size", &size.to_string()), ("mode", mode)], None)?.body.json()?;
+        Ok(v["id"].as_str().map(String::from))
+    }
+
+    /// Folders while the phone walks them, and each photo and video, the ones in the Android trash too. `each` returns false to stop.
     pub fn files(&self, mut each: impl FnMut(Entry) -> bool) -> Res<()> {
-        for line in BufReader::new(self.get("/list", &[], None)?.body).lines() {
+        for line in BufReader::new(self.get("/list", &[("trashed", "1")], None)?.body).lines() {
             let v: Value = line.ok().and_then(|l| serde_json::from_str(&l).ok()).ok_or(CUT)?;
             if v["end"] == true {
                 return Ok(());

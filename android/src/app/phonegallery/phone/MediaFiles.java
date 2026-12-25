@@ -127,9 +127,11 @@ final class MediaFiles {
     }
 
     /** Deletes, moves to the Android trash or takes back from it. Returns the new id, or null when the file is gone for good. */
-    String change(String id, String mode) throws IOException {
+    String change(String id, String mode, String size) throws IOException {
         File f = find(id);
-        if (f == null) throw new IOException("файла уже нет на телефоне");
+        if (f == null) throw new IOException("файла уже нет на телефоне, обновите список");
+        // only the file the user saw: another one may have taken its name since then
+        if (!String.valueOf(f.length()).equals(size)) throw new IOException("файл изменился после сканирования, обновите список");
         String orig = originalName(f.getName());
         if ("forever".equals(mode)) {
             if (!f.delete()) throw new IOException("Android не дал удалить файл");

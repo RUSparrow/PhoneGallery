@@ -17,9 +17,13 @@ regex = { version = "1", default-features = false, features = ["std", "perf", "u
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 getrandom = "0.2"
 
+# `#[implement]` expands to paths in this crate
+windows-core = "0.58"
+
 [dependencies.windows]
 version = "0.58"
 features = [
+    "implement",
     "Win32_Foundation",
     "Win32_Devices_PortableDevices",
     "Win32_System_Com",

@@ -21,6 +21,8 @@ use tiny_http::{Header, Request, Response, Server, StatusCode};
 
 const INDEX_HTML: &str = include_str!("../../static/index.html");
 const APP_JS: &str = include_str!("../../static/app.js");
+const TRASH_JS: &str = include_str!("../../static/trash.js");
+const VIEWER_JS: &str = include_str!("../../static/viewer.js");
 const STYLE_CSS: &str = include_str!("../../static/style.css");
 const PHONE_APK: &[u8] = include_bytes!("../../static/PhoneGallery.apk");
 const WIFI_HTML: &str = include_str!("../../static/wifi.html");
@@ -204,6 +206,11 @@ struct Item {
     date: NaiveDateTime,
     dsrc: &'static str,
     copied: bool,
+    /// Name the file has on the phone now: in the trash it differs from `name`.
+    file_name: String,
+    /// In the phone's trash.
+    trashed: bool,
+    deleted: bool,
 }
 
 impl Item {
@@ -211,9 +218,16 @@ impl Item {
         format!("{}|{}", self.name, self.size)
     }
     fn public(&self) -> Value {
-        json!({"i": self.i, "name": self.name, "size": self.size, "path": self.path, "kind": self.kind,
+        let mut v = json!({"i": self.i, "name": self.name, "size": self.size, "path": self.path, "kind": self.kind,
                "source": self.source, "date": self.date.format("%Y-%m-%dT%H:%M:%S").to_string(),
-               "dsrc": self.dsrc, "copied": self.copied})
+               "dsrc": self.dsrc, "copied": self.copied});
+        if self.trashed {
+            v["trashed"] = json!(true);
+        }
+        if self.deleted {
+            v["deleted"] = json!(true);
+        }
+        v
     }
     fn rel(&self, layout: &str) -> PathBuf {
         media::dest_rel_path(&self.name, &self.path, &self.date, layout)
@@ -328,8 +342,8 @@ fn known_folders() -> Vec<String> {
 fn open_folder(path: &str, auto: bool) -> Result<(), String> {
     {
         let t = transfer().lock().unwrap();
-        if t["state"] == "running" {
-            return Err("Дождитесь конца переноса, потом откройте папку".into());
+        if t["state"] == "running" || deleting() {
+            return Err("Дождитесь конца переноса или удаления, потом откройте папку".into());
         }
         let mut s = state().lock().unwrap();
         if let Some(old) = s.device.take() {
@@ -444,6 +458,9 @@ fn scan_local(root: &Path, gen: u64) -> Result<(), String> {
                 date,
                 dsrc,
                 copied: true,
+                file_name: String::new(),
+                trashed: false,
+                deleted: false,
             });
         }
         let mut s = state().lock().unwrap();
@@ -489,7 +506,7 @@ fn scan_net(phone: &net::Phone, gen: u64) -> Result<(), String> {
         net::Entry::File { id, size, mtime_ms } => {
             let full = id.split_once(':').map_or("", |x| x.1);
             let (path, name) = full.rsplit_once('/').unwrap_or(("", full));
-            let Some(kind) = media::kind_of(name, false, false) else { return true };
+            let Some(kind) = media::kind_of(media::untrashed_name(name).unwrap_or(name), false, false) else { return true };
             let modified = Local.timestamp_millis_opt(mtime_ms.max(0)).single().map(|d| d.naive_local());
             add_item(gen, &id, name, size, path, kind, modified)
         }
@@ -523,6 +540,7 @@ fn visit(dev: &wpd::Device, oid: &str, info: &wpd::Info, path: &str, gen: u64) {
         }
         return;
     }
+    let name = media::untrashed_name(name).unwrap_or(name);
     if name.starts_with('.') || info.size == 0 {
         return;
     }
@@ -530,11 +548,13 @@ fn visit(dev: &wpd::Device, oid: &str, info: &wpd::Info, path: &str, gen: u64) {
     else {
         return;
     };
-    add_item(gen, oid, name, info.size, path, kind, info.modified);
+    add_item(gen, oid, &info.name, info.size, path, kind, info.modified);
 }
 
 /// false when the list is no longer needed: another device or a rescan.
-fn add_item(gen: u64, oid: &str, name: &str, size: u64, path: &str, kind: &'static str, modified: Option<NaiveDateTime>) -> bool {
+fn add_item(gen: u64, oid: &str, file_name: &str, size: u64, path: &str, kind: &'static str, modified: Option<NaiveDateTime>) -> bool {
+    let trashed = media::untrashed_name(file_name);
+    let name = trashed.unwrap_or(file_name); // in the phone's trash: listed there under its own name
     let (date, dsrc) = match media::date_from_name(name) {
         Some(d) => (d, "name"),
         None => (modified.unwrap_or_default(), "mtime"),
@@ -551,6 +571,9 @@ fn add_item(gen: u64, oid: &str, name: &str, size: u64, path: &str, kind: &'stat
         date,
         dsrc,
         copied: false,
+        file_name: file_name.to_string(),
+        trashed: trashed.is_some(),
+        deleted: false,
     };
     let mut s = state().lock().unwrap();
     if s.gen != gen {
@@ -805,6 +828,9 @@ fn start_transfer(ids: Vec<i64>, dest: String, layout: String) -> Result<(), Str
     if st["state"] == "running" {
         return Err("Перенос уже идёт".into());
     }
+    if deleting() {
+        return Err("Дождитесь конца удаления".into());
+    }
     let (items, serial, gen) = {
         let s = state().lock().unwrap();
         let items: Vec<Item> =
@@ -987,6 +1013,186 @@ fn run_transfer(items: Vec<Item>, dest: PathBuf, layout: String, serial: String,
     log(&format!("transfer finished: {ncopied} copied, {nskipped} skipped, {nerr} errors"));
 }
 
+// ---------------------------------------------------------------- deleting
+fn deletion() -> &'static Mutex<Value> {
+    static D: OnceLock<Mutex<Value>> = OnceLock::new();
+    D.get_or_init(|| Mutex::new(json!({"state": "idle"})))
+}
+static DELETE_CANCEL: AtomicBool = AtomicBool::new(false);
+
+fn deleting() -> bool {
+    deletion().lock().unwrap()["state"] == "running"
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DelMode {
+    /// Phone's trash or Windows Recycle Bin.
+    Trash,
+    Forever,
+    /// Back from the phone's trash.
+    Restore,
+}
+
+impl DelMode {
+    fn parse(s: &str) -> Option<DelMode> {
+        match s {
+            "trash" => Some(DelMode::Trash),
+            "forever" => Some(DelMode::Forever),
+            "restore" => Some(DelMode::Restore),
+            _ => None,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            DelMode::Trash => "trash",
+            DelMode::Forever => "forever",
+            DelMode::Restore => "restore",
+        }
+    }
+    fn allows(self, it: &Item) -> bool {
+        !it.deleted
+            && match self {
+                DelMode::Trash => !it.trashed,
+                DelMode::Forever => true,
+                DelMode::Restore => it.trashed,
+            }
+    }
+}
+
+fn start_delete(ids: &[usize], gen: Option<u64>, mode: DelMode, mode_name: &str) -> Result<(), String> {
+    let t = transfer().lock().unwrap(); // held until the job is marked as running, so a transfer cannot start in between
+    if t["state"] == "running" || deleting() {
+        return Err("Дождитесь конца переноса или удаления".into());
+    }
+    let (items, dev, gen) = {
+        let s = state().lock().unwrap();
+        // numbers from an old list would point at other files
+        if gen != Some(s.gen) || s.scan["state"] == "scanning" {
+            return Err("Список файлов обновляется. Дождитесь конца сканирования и выберите заново.".into());
+        }
+        if mode == DelMode::Restore && s.local.is_some() {
+            return Err("Файлы с ПК восстанавливаются из корзины Windows".into());
+        }
+        let items: Vec<Item> = ids.iter().filter_map(|&i| s.items.get(i).cloned()).collect();
+        (items, s.device.clone(), s.gen)
+    };
+    if !items.iter().all(|it| mode.allows(it)) {
+        return Err("Часть файлов уже удалена. Обновите список (⟳) и выберите заново.".into());
+    }
+    DELETE_CANCEL.store(false, Ordering::SeqCst);
+    *deletion().lock().unwrap() = json!({"state": "running", "mode": mode_name, "gen": gen, "total": items.len(), "done": 0,
+                                         "ids": [], "current": "", "errors": [], "started": now_f()});
+    drop(t);
+    std::thread::spawn(move || {
+        wpd::com_init();
+        run_delete(items, dev, gen, mode)
+    });
+    Ok(())
+}
+
+fn run_delete(items: Vec<Item>, dev: Option<Arc<Device>>, gen: u64, mode: DelMode) {
+    let push = |k: &str, v: Value| {
+        let mut d = deletion().lock().unwrap();
+        if let Some(a) = d[k].as_array_mut() {
+            a.push(v);
+        }
+        incr(&mut d, "done", 1);
+    };
+    for it in &items {
+        if DELETE_CANCEL.load(Ordering::SeqCst) || state().lock().unwrap().gen != gen {
+            break;
+        }
+        deletion().lock().unwrap()["current"] = json!(it.name);
+        let r = match (&it.file, &dev) {
+            (Some(f), _) => delete_local(f, it.size, mode).map(|_| None),
+            (None, Some(d)) => delete_on_phone(d, it, mode),
+            (None, None) => Err("телефон отключён".into()),
+        };
+        match r {
+            Ok(moved) => {
+                let mut s = state().lock().unwrap();
+                if s.gen == gen {
+                    if let Some(x) = s.items.get_mut(it.i) {
+                        match moved {
+                            Some(m) => {
+                                x.oid = m.oid;
+                                x.name = m.name;
+                                x.file_name = m.file_name;
+                                x.trashed = mode == DelMode::Trash;
+                            }
+                            None => x.deleted = true,
+                        }
+                    }
+                }
+                drop(s);
+                push("ids", json!(it.i));
+            }
+            Err(e) => {
+                log(&format!("delete error {}: {e}", it.name));
+                push("errors", json!({"name": it.name, "error": e}));
+            }
+        }
+    }
+    let mut d = deletion().lock().unwrap();
+    d["state"] = json!(if d["done"] == d["total"] { "done" } else { "cancelled" });
+    d["current"] = json!("");
+    d["finished"] = json!(now_f());
+}
+
+/// A complete copy is on the PC right now (the `copied` marks are as old as the scan).
+fn has_full_copy(it: &Item) -> bool {
+    copied_path(&serial(), it).and_then(|p| file_size(&p)) == Some(it.size)
+}
+
+fn delete_local(f: &Path, size: u64, mode: DelMode) -> Result<(), String> {
+    // the file may have been replaced since the scan: only delete the one the user saw
+    match file_size(f) {
+        None => return Err("файла уже нет в папке".into()),
+        Some(n) if n != size => return Err("файл изменился после сканирования, обновите список".into()),
+        _ => {}
+    }
+    if mode == DelMode::Forever {
+        fs::remove_file(f).map_err(|e| e.to_string())
+    } else {
+        sys::recycle(f)
+    }
+}
+
+/// Where a file is on the phone after going to the trash or back.
+struct Moved {
+    oid: String,
+    name: String,
+    file_name: String,
+}
+
+/// Returns None when the file is gone for good.
+fn delete_on_phone(dev: &Device, it: &Item, mode: DelMode) -> Result<Option<Moved>, String> {
+    let dev = match dev {
+        Device::Usb(d) => d,
+        Device::Net(p) => {
+            // the app compares the name and the size itself
+            let oid = p.change(&it.oid, it.size, mode.name())?;
+            return Ok(oid.map(|oid| {
+                let file_name = oid.rsplit(['/', ':']).next().unwrap_or_default().to_string();
+                // another file may have taken the old name while this one was in the trash
+                let name = if mode == DelMode::Restore { file_name.clone() } else { it.name.clone() };
+                Moved { oid, name, file_name }
+            }));
+        }
+    };
+    let info = dev.info(&it.oid).map_err(|_| "файл не найден на телефоне, обновите список")?;
+    if info.name != it.file_name || info.size != it.size {
+        return Err("файл изменился после сканирования, обновите список".into());
+    }
+    let name = match mode {
+        DelMode::Forever => return dev.delete(&it.oid).map(|_| None),
+        DelMode::Trash => media::trashed_name(&it.name, now_f() as i64),
+        DelMode::Restore => it.name.clone(),
+    };
+    dev.rename(&it.oid, &name)?;
+    Ok(Some(Moved { oid: it.oid.clone(), name: it.name.clone(), file_name: name }))
+}
+
 // ---------------------------------------------------------------- Wi-Fi receive
 struct WifiSrv {
     server: Arc<Server>,
@@ -1077,6 +1283,9 @@ fn wifi_item(name: &str, size: u64, lm: &str) -> Item {
         date: wifi_date(name, lm),
         dsrc: "name",
         copied: false,
+        file_name: String::new(),
+        trashed: false,
+        deleted: false,
     }
 }
 
@@ -1313,6 +1522,14 @@ fn now_s() -> u64 {
     now_f() as u64
 }
 
+/// Requests that change something are only taken from this program's window. Otherwise any site opened in a browser
+/// on this PC could post to 127.0.0.1 and delete files.
+fn own_page(host: Option<&str>, origin: Option<&str>, port: u16) -> bool {
+    let hosts = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+    host.is_some_and(|h| hosts.iter().any(|x| x == h))
+        && origin.map_or(true, |o| hosts.iter().any(|x| o.strip_prefix("http://") == Some(x)))
+}
+
 fn handle(mut req: Request) {
     wpd::com_init();
     let (path, q) = split_url(req.url());
@@ -1321,6 +1538,11 @@ fn handle(mut req: Request) {
         LAST_UI.store(now_s(), Ordering::Relaxed);
         let range = req.headers().iter().find(|h| h.field.equiv("Range")).map(|h| h.value.as_str().to_string());
         handle_get(&path, &q, range.as_deref())
+    } else if !{
+        let h = |k: &'static str| req.headers().iter().find(|h| h.field.equiv(k)).map(|h| h.value.as_str());
+        own_page(h("Host"), h("Origin"), port())
+    } {
+        Ok(err_resp(403, "forbidden"))
     } else {
         let mut body = String::new();
         let _ = req.as_reader().read_to_string(&mut body);
@@ -1339,6 +1561,8 @@ fn handle_get(path: &str, q: &HashMap<String, String>, range: Option<&str>) -> R
     Ok(match path {
         "/" | "/static/index.html" => bytes_resp(INDEX_HTML.into(), "text/html; charset=utf-8", false),
         "/static/app.js" => bytes_resp(APP_JS.into(), "application/javascript; charset=utf-8", false),
+        "/static/trash.js" => bytes_resp(TRASH_JS.into(), "application/javascript; charset=utf-8", false),
+        "/static/viewer.js" => bytes_resp(VIEWER_JS.into(), "application/javascript; charset=utf-8", false),
         "/static/style.css" => bytes_resp(STYLE_CSS.into(), "text/css; charset=utf-8", false),
         "/static/wifi.html" => bytes_resp(WIFI_HTML.into(), "text/html; charset=utf-8", false),
         "/api/devices" => {
@@ -1402,6 +1626,7 @@ fn handle_get(path: &str, q: &HashMap<String, String>, range: Option<&str>) -> R
             json_resp(&prepare_video(it), 200)
         }
         "/api/transfer" => json_resp(&transfer().lock().unwrap(), 200),
+        "/api/delete" => json_resp(&deletion().lock().unwrap(), 200),
         "/api/drives" => json_resp(&json!({"drives": sys::list_drives()}), 200),
         "/api/wifi" => {
             let w = wifi().lock().unwrap();
@@ -1475,6 +1700,9 @@ fn handle_post(path: &str, body: &Value) -> Result<Resp, String> {
             if empty {
                 return Ok(json_resp(&json!({"error": "Телефон не подключён"}), 400));
             }
+            if deleting() {
+                return Ok(json_resp(&json!({"error": "Дождитесь конца удаления"}), 400));
+            }
             {
                 let mut st = state().lock().unwrap();
                 st.items.clear();
@@ -1520,8 +1748,11 @@ fn handle_post(path: &str, body: &Value) -> Result<Resp, String> {
                 lay = layout();
             }
             let raw = body["ids"].as_array().cloned().unwrap_or_default();
-            let total = state().lock().unwrap().items.len() as i64;
-            let ids: Vec<i64> = raw.iter().filter_map(Value::as_i64).filter(|i| (0..total).contains(i)).collect();
+            let ids: Vec<i64> = {
+                let st = state().lock().unwrap();
+                let live = |i: &i64| *i >= 0 && st.items.get(*i as usize).is_some_and(|it| !it.trashed && !it.deleted);
+                raw.iter().filter_map(Value::as_i64).filter(live).collect()
+            };
             if let Some(msg) = bad_ids_error(raw.len(), ids.len()) {
                 return Ok(json_resp(&json!({"error": msg}), 400));
             }
@@ -1530,8 +1761,42 @@ fn handle_post(path: &str, body: &Value) -> Result<Resp, String> {
                 Err(e) => json_resp(&json!({"error": e}), 500),
             }
         }
+        "/api/delete" | "/api/delete/check" => {
+            let raw = body["ids"].as_array().cloned().unwrap_or_default();
+            let total = state().lock().unwrap().items.len();
+            let mut ids: Vec<usize> = raw.iter().filter_map(Value::as_u64).map(|i| i as usize).filter(|i| *i < total).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            if path == "/api/delete/check" {
+                let its: Vec<Item> = {
+                    let st = state().lock().unwrap();
+                    ids.iter().filter_map(|&i| st.items.get(i).cloned()).collect()
+                };
+                let n = its.iter().filter(|it| !has_full_copy(it)).count();
+                return Ok(json_resp(&json!({"not_on_pc": n}), 200));
+            }
+            if let Some(msg) = bad_ids_error(raw.len(), ids.len()) {
+                return Ok(json_resp(&json!({"error": msg}), 400));
+            }
+            let m = s("mode");
+            let Some(mode) = DelMode::parse(&m) else {
+                return Ok(json_resp(&json!({"error": "Неизвестное действие"}), 400));
+            };
+            match start_delete(&ids, body["gen"].as_u64(), mode, &m) {
+                Ok(()) => json_resp(&json!({"ok": true}), 200),
+                Err(e) => json_resp(&json!({"error": e}), 409),
+            }
+        }
+        "/api/delete/cancel" => {
+            DELETE_CANCEL.store(true, Ordering::SeqCst);
+            json_resp(&json!({"ok": true}), 200)
+        }
         "/api/transfer/cancel" => {
             CANCEL.store(true, Ordering::SeqCst);
+            json_resp(&json!({"ok": true}), 200)
+        }
+        "/api/open" if body["recycle_bin"] == true => {
+            sys::open_recycle_bin();
             json_resp(&json!({"ok": true}), 200)
         }
         "/api/open" => {
@@ -1618,7 +1883,7 @@ fn device_watch() {
             gone = false; // the user is looking at a folder: don't switch away from it
         } else if let Some(devs) = all_devices() {
             let cur = state().lock().unwrap().device.as_ref().map(|d| d.pnp_id().to_string());
-            let busy = transfer().lock().unwrap()["state"] == "running";
+            let busy = transfer().lock().unwrap()["state"] == "running" || deleting();
             let pick = if busy { None } else { watch_pick(&devs, cur.as_deref(), &mut gone) };
             // a phone that refused to open (locked, still asking about USB mode) is retried every 15 s, not every tick
             let retry_later = |p: &str| failed.as_ref().is_some_and(|(f, t)| f == p && t.elapsed() < Duration::from_secs(15));
@@ -1655,7 +1920,7 @@ fn device_watch() {
 fn watchdog() {
     loop {
         std::thread::sleep(Duration::from_secs(10));
-        let busy = transfer().lock().unwrap()["state"] == "running" || wifi().lock().unwrap().srv.is_some();
+        let busy = transfer().lock().unwrap()["state"] == "running" || deleting() || wifi().lock().unwrap().srv.is_some();
         if busy {
             LAST_UI.store(now_s(), Ordering::Relaxed);
         } else if now_s().saturating_sub(LAST_UI.load(Ordering::Relaxed)) > 60 {
@@ -1715,6 +1980,43 @@ mod tests {
         assert_eq!(wifi_item("VID_20231005_123456.mp4", 1, "").kind, "video");
         assert_eq!(wifi_item("a.jpg", 1, "").kind, "image");
         assert_eq!(wifi_item("a.bin", 1, "").kind, "image");
+    }
+
+    #[test]
+    fn delete_rules() {
+        let mut it = wifi_item("a.jpg", 1, "");
+        assert!(DelMode::Trash.allows(&it) && DelMode::Forever.allows(&it) && !DelMode::Restore.allows(&it));
+        it.trashed = true;
+        assert!(!DelMode::Trash.allows(&it) && DelMode::Forever.allows(&it) && DelMode::Restore.allows(&it));
+        it.deleted = true;
+        assert!(!DelMode::Forever.allows(&it) && !DelMode::Restore.allows(&it));
+        assert!(DelMode::parse("").is_none());
+    }
+
+    #[test]
+    fn requests_from_other_sites() {
+        let ok = |h, o| own_page(h, o, 8765);
+        assert!(ok(Some("127.0.0.1:8765"), Some("http://127.0.0.1:8765")));
+        assert!(ok(Some("localhost:8765"), None));
+        assert!(!ok(Some("127.0.0.1:8765"), Some("https://evil.example")));
+        assert!(!ok(Some("127.0.0.1:8765"), Some("null")));
+        assert!(!ok(Some("evil.example:8765"), Some("http://evil.example:8765")));
+        assert!(!ok(None, None));
+    }
+
+    #[test]
+    fn delete_only_the_scanned_file() {
+        let dir = std::env::temp_dir().join(format!("pg-del-{:x}", sys::rand_u64()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("тест фото.jpg");
+        fs::write(&f, b"12345").unwrap();
+        assert!(delete_local(&f, 4, DelMode::Forever).is_err());
+        assert!(delete_local(&f, 4, DelMode::Trash).is_err());
+        assert!(f.exists());
+        delete_local(&f, 5, DelMode::Forever).unwrap();
+        assert!(!f.exists());
+        assert!(delete_local(&f, 5, DelMode::Forever).is_err());
+        let _ = fs::remove_dir(&dir);
     }
 
     #[test]

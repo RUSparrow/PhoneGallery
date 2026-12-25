@@ -78,6 +78,23 @@ fn ext(name: &str) -> String {
     name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default()
 }
 
+/// Android 11+ keeps a trashed file next to the original: `.trashed-<unix time when it expires>-<original name>`.
+const TRASH_DAYS: i64 = 30;
+
+/// Original name of a file in the Android trash, None for any other file.
+pub fn untrashed_name(name: &str) -> Option<&str> {
+    let head = name.get(..9)?;
+    if !head.eq_ignore_ascii_case(".trashed-") {
+        return None;
+    }
+    let (exp, orig) = name[9..].split_once('-')?;
+    (!exp.is_empty() && exp.bytes().all(|b| b.is_ascii_digit()) && !orig.is_empty()).then_some(orig)
+}
+
+pub fn trashed_name(name: &str, now: i64) -> String {
+    format!(".trashed-{}-{name}", now + TRASH_DAYS * 86400)
+}
+
 pub fn kind_of(name: &str, is_image: bool, is_video: bool) -> Option<&'static str> {
     let e = ext(name);
     if VIDEO_EXT.contains(&e.as_str()) {
@@ -169,6 +186,16 @@ pub fn dest_rel_path(name: &str, phone_path: &str, dt: &NaiveDateTime, layout: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trash_names() {
+        assert_eq!(trashed_name("IMG_1.jpg", 1_000_000_000), ".trashed-1002592000-IMG_1.jpg");
+        assert_eq!(untrashed_name(".trashed-1002592000-IMG-20231005-WA0001.jpg"), Some("IMG-20231005-WA0001.jpg"));
+        for n in [".trashed-x-a.jpg", ".trashed--a.jpg", ".trashed-1-", ".pending-1-a.jpg", "a.jpg", "", "фото с моря.jpg"] {
+            assert_eq!(untrashed_name(n), None, "{n}");
+        }
+    }
+
     #[test]
     fn dates() {
         let f = |s: &str| date_from_name(s).map(|d| d.format("%Y-%m-%dT%H:%M:%S").to_string());

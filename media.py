@@ -53,6 +53,21 @@ def date_from_name(name):
     return None
 
 
+# Android 11+ keeps a trashed file next to the original: .trashed-<unix time when it expires>-<original name>
+_TRASHED = re.compile(r"^\.trashed-(\d+)-(.+)$", re.I)
+TRASH_DAYS = 30
+
+
+def untrashed_name(name):
+    """Original name of a file in the Android trash, None for any other file."""
+    m = _TRASHED.match(name)
+    return m.group(2) if m else None
+
+
+def trashed_name(name, now):
+    return f".trashed-{int(now) + TRASH_DAYS * 86400}-{name}"
+
+
 def kind_of(name, is_image_ct=False, is_video_ct=False):
     ext = os.path.splitext(name)[1].lower()
     if ext in VIDEO_EXT:
