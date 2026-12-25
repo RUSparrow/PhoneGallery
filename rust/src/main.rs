@@ -133,6 +133,8 @@ fn layout() -> String {
 struct Item {
     i: usize,
     oid: String,
+    /// Set when the item comes from a folder on this PC and not from a phone.
+    file: Option<PathBuf>,
     name: String,
     size: u64,
     path: String,
@@ -161,6 +163,10 @@ struct St {
     device: Option<Arc<wpd::Device>>,
     device_name: String,
     serial: String,
+    /// Folder on this PC shown instead of a phone.
+    local: Option<PathBuf>,
+    /// The folder was opened by itself at start: a phone may replace it.
+    local_auto: bool,
     items: Vec<Item>,
     scan: Value,
     gen: u64,
@@ -173,6 +179,8 @@ fn state() -> &'static Mutex<St> {
             device: None,
             device_name: String::new(),
             serial: String::new(),
+            local: None,
+            local_auto: false,
             items: vec![],
             scan: json!({"state": "idle", "folders": 0, "current": "", "error": null, "started": 0}),
             gen: 0,
@@ -198,8 +206,50 @@ fn connect(pnp: &str, name: &str) -> Result<(), String> {
         s.device = Some(dev);
         s.device_name = name.to_string();
         s.serial = serial_from_pnp(pnp);
+        s.local = None;
         s.items.clear();
         s.gen += 1;
+    }
+    start_scan();
+    Ok(())
+}
+
+fn folder_name(p: &str) -> String {
+    Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string())
+}
+
+/// Folders offered for offline viewing: the last opened one and the transfer destination.
+fn known_folders() -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for p in [setting("folder"), setting("dest")] {
+        if !p.is_empty() && Path::new(&p).is_dir() && !out.iter().any(|x| x.to_lowercase() == p.to_lowercase()) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Show a folder of this PC as the gallery, no phone needed.
+fn open_folder(path: &str, auto: bool) -> Result<(), String> {
+    {
+        let t = transfer().lock().unwrap();
+        if t["state"] == "running" {
+            return Err("Дождитесь конца переноса, потом откройте папку".into());
+        }
+        let mut s = state().lock().unwrap();
+        if let Some(old) = s.device.take() {
+            old.close();
+        }
+        s.device_name = folder_name(path);
+        s.serial.clear();
+        s.local = Some(PathBuf::from(path));
+        s.local_auto = auto;
+        s.items.clear();
+        s.gen += 1;
+    }
+    if !auto {
+        settings().data.lock().unwrap().insert("folder".into(), json!(path));
+        settings().save();
     }
     start_scan();
     Ok(())
@@ -209,20 +259,25 @@ const SKIP_DIRS: &[&str] = &["android/data", "android/obb", "lost.dir"];
 const PRIORITY: &[&str] = &["dcim", "pictures", "movies", "download", "documents", "telegram", "whatsapp"];
 
 fn start_scan() {
-    let (gen, dev) = {
+    let (gen, dev, local) = {
         let mut s = state().lock().unwrap();
-        let Some(dev) = s.device.clone() else {
+        let (dev, local) = (s.device.clone(), s.local.clone());
+        if dev.is_none() && local.is_none() {
             // Nothing to scan: never leave the UI showing "scanning" forever.
             s.scan = json!({"state": "idle", "folders": 0, "current": "", "error": null, "started": 0});
             return;
-        };
+        }
         s.scan = json!({"state": "scanning", "folders": 0, "current": "", "error": null, "started": now_f()});
-        (s.gen, dev)
+        (s.gen, dev, local)
     };
     std::thread::spawn(move || {
         wpd::com_init();
         let t0 = Instant::now();
-        let r = scan(&dev, gen);
+        let r = match (&local, &dev) {
+            (Some(root), _) => scan_local(root, gen),
+            (None, Some(dev)) => scan(dev, gen),
+            (None, None) => Ok(()),
+        };
         let mut s = state().lock().unwrap();
         if s.gen != gen {
             return;
@@ -239,6 +294,72 @@ fn start_scan() {
             }
         }
     });
+}
+
+fn scan_local(root: &Path, gen: u64) -> Result<(), String> {
+    if !root.is_dir() {
+        return Err("папка не найдена".into());
+    }
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    while let Some((folder, rel)) = stack.pop() {
+        {
+            let mut s = state().lock().unwrap();
+            if s.gen != gen {
+                return Ok(());
+            }
+            let f = s.scan["folders"].as_u64().unwrap_or(0) + 1;
+            s.scan["folders"] = json!(f);
+            s.scan["current"] = json!(rel);
+        }
+        let Ok(entries) = fs::read_dir(&folder) else { continue }; // no access
+        let mut found = vec![];
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Ok(ft) = e.file_type() else { continue };
+            // is_symlink is also true for junctions
+            if name.starts_with(['.', '$']) || ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                let sub = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+                if !SKIP_DIRS.contains(&sub.to_lowercase().as_str()) {
+                    stack.push((e.path(), sub));
+                }
+                continue;
+            }
+            let Some(kind) = media::kind_of(&name, false, false) else { continue };
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.len() == 0 {
+                continue;
+            }
+            let (date, dsrc) = match media::date_from_name(&name) {
+                Some(d) => (d, "name"),
+                None => (meta.modified().map(|t| chrono::DateTime::<Local>::from(t).naive_local()).unwrap_or_default(), "mtime"),
+            };
+            found.push(Item {
+                i: 0,
+                oid: String::new(),
+                file: Some(e.path()),
+                size: meta.len(),
+                path: rel.clone(),
+                kind,
+                source: media::local_source_of(&rel, &name),
+                name,
+                date,
+                dsrc,
+                copied: true,
+            });
+        }
+        let mut s = state().lock().unwrap();
+        if s.gen != gen {
+            return Ok(());
+        }
+        for mut it in found {
+            it.i = s.items.len();
+            s.items.push(it);
+        }
+    }
+    Ok(())
 }
 
 fn scan(dev: &wpd::Device, gen: u64) -> Result<(), String> {
@@ -298,6 +419,7 @@ fn visit(dev: &wpd::Device, oid: &str, info: &wpd::Info, path: &str, gen: u64) {
     let mut it = Item {
         i: 0,
         oid: oid.to_string(),
+        file: None,
         name: name.clone(),
         size: info.size,
         path: path.to_string(),
@@ -322,6 +444,9 @@ fn file_size(p: &Path) -> Option<u64> {
 
 /// Where this item already lives on the PC (ledger or expected destination).
 fn copied_path(serial: &str, it: &Item) -> Option<PathBuf> {
+    if let Some(f) = &it.file {
+        return f.exists().then(|| f.clone()); // shown from a folder on this PC
+    }
     let led = ledger().data.lock().unwrap().get(serial).and_then(|m| m.get(it.key())).and_then(|v| v.as_str()).map(PathBuf::from);
     if let Some(p) = led {
         if p.exists() {
@@ -380,7 +505,19 @@ fn vcache_ready(it: &Item) -> Option<PathBuf> {
 /// Upper bound for one ffmpeg run, same as the Python build (`timeout=60`).
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn video_thumb_from_file(src: &Path, out: &Path) -> bool {
+/// Thumbnail of a file on this PC: from Windows itself, else from ffmpeg.
+fn local_thumb(it: &Item, src: &Path, out: &Path) -> bool {
+    // never let a half-written file into the cache
+    let tmp = out.with_extension(format!("{:x}.jpg", sys::rand_u64()));
+    let ok = (sys::shell_thumb(src, &tmp, 400) || video_thumb_from_file(src, &tmp, it.kind == "video"))
+        && fs::rename(&tmp, out).is_ok();
+    if !ok {
+        let _ = fs::remove_file(&tmp);
+    }
+    ok
+}
+
+fn video_thumb_from_file(src: &Path, out: &Path, seek: bool) -> bool {
     static FF: Mutex<()> = Mutex::new(());
     let Some(ff) = ffmpeg() else { return false };
     let _g = FF.lock().unwrap_or_else(|e| e.into_inner());
@@ -394,8 +531,8 @@ fn video_thumb_from_file(src: &Path, out: &Path) -> bool {
         args.extend([o("-i"), src.as_os_str(), o("-frames:v"), o("1"), o("-vf"), o("scale=320:-2"), out.as_os_str()]);
         sys::run_hidden(ff, &args, FFMPEG_TIMEOUT)
     };
-    let mut res = run(true);
-    if res.is_ok() && file_size(out).unwrap_or(0) == 0 {
+    let mut res = run(seek);
+    if seek && res.is_ok() && file_size(out).unwrap_or(0) == 0 {
         res = run(false);
     }
     if let Err(e) = res {
@@ -412,13 +549,16 @@ fn get_thumb(it: &Item) -> Option<Vec<u8>> {
     if let Ok(d) = fs::read(&cp) {
         return Some(d);
     }
+    if let Some(f) = &it.file {
+        return if local_thumb(it, f, &cp) { fs::read(&cp).ok() } else { None };
+    }
     if it.kind == "image" {
         let data = device()?.read_all(&it.oid, true).ok().filter(|d| !d.is_empty())?;
         let _ = fs::write(&cp, &data);
         return Some(data);
     }
     let local = copied_path(&serial(), it).or_else(|| vcache_ready(it))?;
-    if video_thumb_from_file(&local, &cp) {
+    if video_thumb_from_file(&local, &cp, true) {
         return fs::read(&cp).ok();
     }
     None
@@ -793,6 +933,7 @@ fn wifi_item(name: &str, size: u64, lm: &str) -> Item {
     Item {
         i: 0,
         oid: String::new(),
+        file: None,
         name: name.into(),
         size,
         path: "WiFi".into(),
@@ -1001,6 +1142,7 @@ fn mime_of(name: &str) -> &'static str {
         "webp" => "image/webp",
         "heic" => "image/heic",
         "heif" => "image/heif",
+        "avif" => "image/avif",
         "bmp" => "image/bmp",
         "mp4" | "m4v" => "video/mp4",
         "mov" => "video/quicktime",
@@ -1049,10 +1191,13 @@ fn handle_get(path: &str, q: &HashMap<String, String>, range: Option<&str>) -> R
         "/static/wifi.html" => bytes_resp(WIFI_HTML.into(), "text/html; charset=utf-8", false),
         "/api/devices" => {
             let devs: Vec<Value> =
-                wpd::list_devices()?.into_iter().map(|(p, n)| json!({"pnp": p, "name": n})).collect();
+                // an error means no phone support on this PC: folders still work
+                wpd::list_devices().unwrap_or_default().into_iter().map(|(p, n)| json!({"pnp": p, "name": n})).collect();
+            let folders: Vec<Value> =
+                known_folders().into_iter().map(|p| json!({"name": folder_name(&p), "path": p})).collect();
             let s = state().lock().unwrap();
             json_resp(&json!({"devices": devs, "connected": s.device.as_ref().map(|d| d.pnp_id.clone()),
-                              "name": s.device_name}), 200)
+                              "name": s.device_name, "local": s.local, "folders": folders}), 200)
         }
         "/api/state" => {
             let since = qi(q, "since", 0).max(0) as usize;
@@ -1060,7 +1205,7 @@ fn handle_get(path: &str, q: &HashMap<String, String>, range: Option<&str>) -> R
                 let s = state().lock().unwrap();
                 let items: Vec<Value> = s.items.iter().skip(since).map(Item::public).collect();
                 json!({"scan": s.scan, "since": since, "total": s.items.len(), "items": items, "gen": s.gen,
-                       "device": s.device_name})
+                       "device": s.device_name, "local": s.local})
             };
             let mut v = v;
             v["settings"] = Value::Object(settings().data.lock().unwrap().clone());
@@ -1081,6 +1226,8 @@ fn handle_get(path: &str, q: &HashMap<String, String>, range: Option<&str>) -> R
             let local = copied_path(&serial(), &it).or_else(|| if it.kind == "video" { vcache_ready(&it) } else { None });
             if let Some(p) = local {
                 file_resp(&p, mime_of(&it.name), range)
+            } else if it.file.is_some() {
+                err_resp(404, "not found") // deleted or moved since the scan
             } else if it.kind == "video" {
                 err_resp(409, "prepare first")
             } else {
@@ -1127,8 +1274,27 @@ fn handle_post(path: &str, body: &Value) -> Result<Resp, String> {
             connect(&pnp, &name)?;
             json_resp(&json!({"ok": true}), 200)
         }
+        "/api/folder" => {
+            let mut p = s("path");
+            if p.is_empty() {
+                let initial = known_folders().into_iter().next().unwrap_or_default();
+                match sys::pick_folder(&initial, "Папка с фото и видео") {
+                    Some(x) => p = x,
+                    None => return Ok(json_resp(&json!({"ok": false}), 200)), // dialog cancelled
+                }
+            }
+            if !Path::new(&p).is_dir() {
+                return Ok(json_resp(&json!({"error": format!("Папка не найдена: {p}")}), 400));
+            }
+            open_folder(&p, false)?;
+            json_resp(&json!({"ok": true, "path": p}), 200)
+        }
         "/api/rescan" => {
-            if device().is_none() {
+            let empty = {
+                let st = state().lock().unwrap();
+                st.device.is_none() && st.local.is_none()
+            };
+            if empty {
                 return Ok(json_resp(&json!({"error": "Телефон не подключён"}), 400));
             }
             {
@@ -1153,7 +1319,7 @@ fn handle_post(path: &str, body: &Value) -> Result<Resp, String> {
             json_resp(&Value::Object(settings().data.lock().unwrap().clone()), 200)
         }
         "/api/pickfolder" => {
-            if let Some(p) = sys::pick_folder(&setting("dest")) {
+            if let Some(p) = sys::pick_folder(&setting("dest"), "Куда сохранять фото и видео") {
                 settings().data.lock().unwrap().insert("dest".into(), json!(p));
                 settings().save();
                 refresh_copied();
@@ -1161,6 +1327,9 @@ fn handle_post(path: &str, body: &Value) -> Result<Resp, String> {
             json_resp(&json!({"dest": setting("dest")}), 200)
         }
         "/api/transfer" => {
+            if state().lock().unwrap().local.is_some() {
+                return Ok(json_resp(&json!({"error": "Эти файлы уже на ПК. Для переноса выберите телефон."}), 400));
+            }
             let mut dest = s("dest");
             if dest.is_empty() {
                 dest = setting("dest");
@@ -1215,10 +1384,16 @@ fn handle_post(path: &str, body: &Value) -> Result<Resp, String> {
 }
 
 // ---------------------------------------------------------------- main
+/// A phone on the cable. Memory sticks and card reader slots are listed by WPD too, as
+/// `\\?\swd#wpdbusenum#_??_usbstor#...`, even when the slot is empty.
+fn is_phone(pnp: &str) -> bool {
+    pnp.to_lowercase().starts_with(r"\\?\usb#")
+}
+
 /// What the device watcher should connect to, given the devices Windows sees now.
 /// `cur` is the connected device's PnP id, `gone` whether it has been missing since the last connect.
 fn watch_pick(devs: &[(String, String)], cur: Option<&str>, gone: &mut bool) -> Option<(String, String)> {
-    let usb = || devs.iter().find(|(p, _)| p.to_lowercase().contains("usb")).cloned();
+    let usb = || devs.iter().find(|(p, _)| is_phone(p)).cloned();
     match cur {
         None => usb(),
         Some(c) => match devs.iter().find(|(p, _)| p == c) {
@@ -1238,8 +1413,15 @@ fn device_watch() {
     wpd::com_init();
     let mut gone = false;
     let mut failed: Option<(String, Instant)> = None;
+    let mut first = true;
     loop {
-        if let Ok(devs) = wpd::list_devices() {
+        let in_folder = {
+            let s = state().lock().unwrap();
+            s.local.is_some() && !s.local_auto
+        };
+        if in_folder {
+            gone = false; // the user is looking at a folder: don't switch away from it
+        } else if let Ok(devs) = wpd::list_devices() {
             let cur = state().lock().unwrap().device.as_ref().map(|d| d.pnp_id.clone());
             let busy = transfer().lock().unwrap()["state"] == "running";
             let pick = if busy { None } else { watch_pick(&devs, cur.as_deref(), &mut gone) };
@@ -1256,6 +1438,18 @@ fn device_watch() {
                         log(&format!("connect failed {name}: {e}"));
                         failed = Some((pnp, Instant::now()));
                     }
+                }
+            }
+        }
+        if std::mem::take(&mut first) {
+            // started without a phone: show the photos that are already on the PC
+            let empty = {
+                let s = state().lock().unwrap();
+                s.device.is_none() && s.local.is_none()
+            };
+            if let Some(p) = known_folders().first().filter(|_| empty) {
+                if let Err(e) = open_folder(p, true) {
+                    log(&format!("cannot open folder {p}: {e}"));
                 }
             }
         }
@@ -1338,7 +1532,11 @@ mod tests {
     fn watcher() {
         let usb = ("\\\\?\\usb#vid_2a70&pid_f003#abc#{6ac27878}".to_string(), "OnePlus 8T".to_string());
         let other = ("\\\\?\\swd#wpdbusenum#e".to_string(), "Photos".to_string());
+        let reader = (r"\\?\swd#wpdbusenum#_??_usbstor#disk&ven_generic#1#{6ac27878}".to_string(), "F:\\".to_string());
         let mut gone = false;
+        // an empty card reader slot is not a phone, even when listed first
+        assert_eq!(watch_pick(&[reader.clone()], None, &mut gone), None);
+        assert_eq!(watch_pick(&[reader.clone(), usb.clone()], None, &mut gone), Some(usb.clone()));
         // nothing connected, phone plugged in later
         assert_eq!(watch_pick(&[other.clone()], None, &mut gone), None);
         assert_eq!(watch_pick(&[other.clone(), usb.clone()], None, &mut gone), Some(usb.clone()));

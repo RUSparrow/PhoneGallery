@@ -92,6 +92,18 @@ def source_of(path, name):
     return top or "Другое"
 
 
+_WHATSAPP_NAME = re.compile(r"^(img|vid)-\d{8}-wa\d+", re.I)
+_YEAR_DIR = re.compile(r"^(19|20)\d{2}(-\d{2}){0,2}$")
+
+
+def local_source_of(path, name):
+    """source_of for a folder on the PC, where files usually lie in 2026/2026-11 and not in the phone's folders."""
+    if _WHATSAPP_NAME.match(name):
+        return "WhatsApp"
+    s = source_of(path, name)
+    return "Другое" if _YEAR_DIR.match(s) else s
+
+
 def dest_rel_path(item, layout):
     """Relative destination path for an item. layout: 'month' | 'year' | 'day' | 'flat' | 'phone'."""
     dt = datetime.datetime.fromisoformat(item["date"])

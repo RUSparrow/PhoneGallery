@@ -6,7 +6,7 @@ const WD = ["вс","пн","вт","ср","чт","пт","сб"];
 
 const st = {
   items: [], gen: -1, order: [], sel: new Set(), last: null,
-  kind: "all", onlyNew: false, src: "", device: null, scan: {}, settings: {}, dirty: true,
+  kind: "all", onlyNew: false, src: "", local: null, scan: {}, settings: {}, dirty: true,
 };
 const tiles = new Map();          // i -> element
 let renderTimer = null;
@@ -36,6 +36,8 @@ function toast(msg, err = false, ms = 3500) {
   const t = document.createElement("div"); t.className = "toast" + (err ? " err" : ""); t.textContent = msg;
   document.body.appendChild(t); setTimeout(() => t.remove(), ms);
 }
+const esc = (s) => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const FOLDER = "folder:";         // prefix of folder entries in the device list
 const dkey = (it) => it.date.slice(0, 10);
 const mkey = (it) => it.date.slice(0, 7);
 
@@ -44,29 +46,56 @@ async function pollDevices() {
   try {
     const d = await api("/api/devices");
     const sel = $("#devSel");
-    const opts = d.devices.map(x => `<option value="${encodeURIComponent(x.pnp)}">${x.name}</option>`).join("");
-    if (sel.dataset.opts !== opts) { sel.innerHTML = opts || "<option>Нет устройств</option>"; sel.dataset.opts = opts; }
-    if (d.connected) sel.value = encodeURIComponent(d.connected);
+    const opts = (d.connected || d.local ? "" : '<option value="">Нет устройств</option>') +
+      d.devices.map(x => `<option value="${encodeURIComponent(x.pnp)}">${esc(x.name)}</option>`).join("") +
+      d.folders.map(x => `<option value="${FOLDER + encodeURIComponent(x.path)}" title="${esc(x.path)}">📂 ${esc(x.name)}</option>`).join("");
+    if (sel.dataset.opts !== opts) { sel.innerHTML = opts; sel.dataset.opts = opts; }
+    if (document.activeElement !== sel || sel.dataset.cur !== String(d.connected || d.local)) {
+      sel.value = d.connected ? encodeURIComponent(d.connected) : d.local ? FOLDER + encodeURIComponent(d.local) : "";
+      sel.dataset.cur = String(d.connected || d.local);
+    }
     const present = d.devices.some(x => x.pnp === d.connected);
-    st.device = d.connected && present ? d.name : null;
     // Connecting a newly plugged or replugged phone is done by the server itself (device watcher).
     if (d.connected && !present) { $("#scanInfo").textContent = "Телефон отключён — подключите снова"; st.gone = true; }
     if (d.connected && present && st.gone) { st.gone = false; toast("Телефон снова подключён"); }
   } catch (e) { console.warn(e); }
 }
 $("#devSel").onchange = async (e) => {
-  await api("/api/connect", { pnp: decodeURIComponent(e.target.value) }).catch(err => toast(err.message, true));
+  const v = e.target.value; if (!v) return;
+  if (v.startsWith(FOLDER)) await openFolder(decodeURIComponent(v.slice(FOLDER.length)));
+  else await api("/api/connect", { pnp: decodeURIComponent(v) }).catch(err => toast(err.message, true));
+  e.target.dataset.cur = ""; pollDevices();
 };
+// Show a folder of this PC as the gallery; without a path the server asks with the Windows folder dialog.
+async function openFolder(path) {
+  try {
+    const r = await api("/api/folder", path ? { path } : {});
+    if (r.ok) { pollDevices(); pollState(); }
+    return r.ok;
+  } catch (e) { toast(e.message, true, 6000); }
+}
+$("#folderBtn").onclick = $("#emptyFolder").onclick = () => openFolder();
 $("#rescan").onclick = () => api("/api/rescan", {}).catch(e => toast(e.message, true));
 
+let stateTimer = null, stateBusy = false;
 async function pollState() {
+  if (stateBusy) return;
+  stateBusy = true; clearTimeout(stateTimer);
+  try { await loadState(); } finally {
+    stateBusy = false; stateTimer = setTimeout(pollState, st.scan.state === "scanning" ? 1200 : 4000);
+  }
+}
+async function loadState() {
   try {
     const since = st.items.length;
     const d = await api("/api/state?since=" + since);
     if (d.gen !== st.gen) {           // device changed / rescan
       st.gen = d.gen; st.items = []; st.sel.clear(); tiles.clear(); $("#gallery").innerHTML = "";
-      if (since) return pollState();
+      if (lbI != null) closeLb();     // its index belongs to the old list
+      st.dirty = true;
+      if (since) return loadState();
     }
+    if (st.local !== d.local) { st.local = d.local; document.body.classList.toggle("local", !!d.local); st.dirty = true; }
     if (d.since === st.items.length && d.items.length) { st.items.push(...d.items); st.dirty = true; }
     st.scan = d.scan; st.settings = d.settings;
     const n = st.items.length;
@@ -79,7 +108,6 @@ async function pollState() {
     updateDest();
     if (st.dirty) scheduleRender();
   } catch (e) { console.warn(e); }
-  setTimeout(pollState, st.scan.state === "scanning" ? 1200 : 4000);
 }
 
 // ------------------------------------------------------------------ filtering + rendering
@@ -91,7 +119,7 @@ function computeOrder() {
     [...srcs.entries()].sort((a, b) => b[1] - a[1]).map(([k, v]) => `<option value="${k}">${k} (${v})</option>`).join("");
   if (ss.dataset.h !== html) { ss.innerHTML = html; ss.dataset.h = html; ss.value = cur; }
   st.order = st.items.filter(it =>
-    (st.kind === "all" || it.kind === st.kind) && (!st.onlyNew || !it.copied) && (!st.src || it.source === st.src)
+    (st.kind === "all" || it.kind === st.kind) && (!st.onlyNew || st.local || !it.copied) && (!st.src || it.source === st.src)
   ).sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.i - a.i)).map(it => it.i);
 }
 
@@ -122,11 +150,14 @@ function tileFor(it) {
   return t;
 }
 
+const EMPTY_PHONE = [$("#empty h2").textContent, $("#empty p").innerHTML];
 function render() {
   st.dirty = false;
   computeOrder();
   const g = $("#gallery");
   $("#empty").classList.toggle("hidden", st.items.length > 0 || st.scan.state === "scanning");
+  $("#empty h2").textContent = st.local ? "В этой папке нет фото и видео" : EMPTY_PHONE[0];
+  $("#empty p").innerHTML = st.local ? `${esc(st.local)}<br>Выберите другую папку или подключите телефон.` : EMPTY_PHONE[1];
   updateFilterEmpty();
   const scrollTop = $("#main").scrollTop;
   const frag = document.createDocumentFragment();
@@ -164,7 +195,7 @@ function updateFilterEmpty() {
   const show = st.items.length > 0 && st.order.length === 0 && !scanning;
   $("#emptyFilter").classList.toggle("hidden", !show);
   if (!show) return;
-  const allCopied = st.onlyNew && st.items.some(it => (st.kind === "all" || it.kind === st.kind) && (!st.src || it.source === st.src));
+  const allCopied = st.onlyNew && !st.local && st.items.some(it => (st.kind === "all" || it.kind === st.kind) && (!st.src || it.source === st.src));
   const what = st.kind === "image" ? "фото" : st.kind === "video" ? "видео" : "фото и видео";
   $("#emptyFilter .big").textContent = allCopied ? "✅" : "🔍";
   $("#emptyFilter h2").textContent = allCopied ? "Всё уже на ПК" : "Ничего не найдено";
@@ -239,6 +270,7 @@ function updateSel() {
   document.body.classList.toggle("selecting", n > 0);
 }
 function setSel(ids, on) {
+  if (st.local) return;             // a folder on this PC is only viewed
   for (const i of ids) { on ? st.sel.add(i) : st.sel.delete(i); const t = tiles.get(i); if (t) t.classList.toggle("sel", on); }
   updateGroupHeads(); updateSel();
 }
@@ -252,6 +284,7 @@ $("#gallery").addEventListener("click", (e) => {
   const t = e.target.closest(".tile"); if (!t) return;
   const i = +t.dataset.i;
   const onCheck = e.target.closest(".ck");
+  if (st.local) return openLb(i);
   if (e.shiftKey && st.last != null) {
     const a = st.order.indexOf(st.last), b = st.order.indexOf(i);
     if (a >= 0 && b >= 0) { setSel(st.order.slice(Math.min(a, b), Math.max(a, b) + 1), true); st.last = i; return; }
@@ -342,15 +375,15 @@ async function showLb() {
   const it = st.items[lbI], stage = $("#lbStage");
   const d = new Date(it.date);
   $("#lbInfo").innerHTML = `<b>${it.name}</b><span>${d.getDate()} ${MONTHS_G[d.getMonth()]} ${d.getFullYear()}, ${it.date.slice(11, 16)}${it.dsrc === "mtime" ? " (дата файла)" : ""}</span>
-    <span>${fmtSize(it.size)}</span><span>${it.path}</span>${it.copied ? '<span style="color:var(--ok)">✓ уже на ПК</span> <button class="ghost" id="lbShow">Показать в папке</button>' : ""}
-    <span style="margin-left:auto"></span><button class="ghost" id="lbSel">${st.sel.has(lbI) ? "✓ Выбрано" : "Выбрать"}</button>`;
-  $("#lbSel").onclick = () => { setSel([lbI], !st.sel.has(lbI)); showLb(); };
+    <span>${fmtSize(it.size)}</span><span>${it.path}</span>${it.copied ? (st.local ? "" : '<span style="color:var(--ok)">✓ уже на ПК</span> ') + '<button class="ghost" id="lbShow">Показать в папке</button>' : ""}
+    <span style="margin-left:auto"></span>${st.local ? "" : `<button class="ghost" id="lbSel">${st.sel.has(lbI) ? "✓ Выбрано" : "Выбрать"}</button>`}`;
+  if ($("#lbSel")) $("#lbSel").onclick = () => { setSel([lbI], !st.sel.has(lbI)); showLb(); };
   if ($("#lbShow")) $("#lbShow").onclick = () => api("/api/open", { i: lbI });
   if (it.kind === "image") {
     stage.innerHTML = `<div class="loading">Загрузка…</div>`;
     const img = new Image(); const want = lbI;
     img.onload = () => { if (lbI === want) stage.replaceChildren(img); };
-    img.onerror = () => { if (lbI === want) stage.innerHTML = `<div class="loading">Этот формат браузер не показывает (${it.name.split(".").pop()}).<br>Файл всё равно перенесётся.</div>`; };
+    img.onerror = () => { if (lbI === want) stage.innerHTML = `<div class="loading">Этот формат браузер не показывает (${it.name.split(".").pop()}).<br>${st.local ? "Нажмите «Показать в папке», чтобы открыть его в другой программе." : "Файл всё равно перенесётся."}</div>`; };
     img.src = "/api/view?i=" + it.i;
   } else {
     const want = lbI;
@@ -383,7 +416,7 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") closeLb();
     else if (e.key === "ArrowLeft") lbGo(-1);
     else if (e.key === "ArrowRight") lbGo(1);
-    else if (e.key === " ") { e.preventDefault(); setSel([lbI], !st.sel.has(lbI)); showLb(); }
+    else if (e.key === " " && !st.local) { e.preventDefault(); setSel([lbI], !st.sel.has(lbI)); showLb(); }
     return;
   }
   if (e.key === "Escape") setSel([...st.sel], false);
@@ -493,9 +526,10 @@ $("#wifiBtn").onclick = async () => {
       <div class="muted" style="font-size:12px;margin-top:8px">Файлы сохраняются в <b>${st.settings.dest}</b> по датам. Не блокируйте экран телефона во время отправки. Если Windows спросит про доступ к сети для PhoneGallery — разрешите для частных сетей.</div>
     </div></div>
     <div id="wifiRecv" class="recv muted">Ожидаю файлы…</div>
-    <div class="row"><button class="ghost" id="wifiStop">Выключить приём</button><button class="primary" id="wifiClose">Свернуть</button></div>`);
+    <div class="row"><button class="ghost" id="wifiStop">Выключить приём</button><button class="ghost" id="wifiView">📂 Смотреть принятое</button><button class="primary" id="wifiClose">Свернуть</button></div>`);
   $("#wifiStop").onclick = async () => { await api("/api/wifi/stop", {}); closeModal(); toast("Приём по Wi-Fi выключен"); };
   $("#wifiClose").onclick = closeModal;
+  $("#wifiView").onclick = async () => { if (await openFolder(st.settings.dest)) closeModal(); };
   const tick = async () => {
     const s = await api("/api/wifi").catch(() => null);
     if (s && $("#wifiRecv")) {

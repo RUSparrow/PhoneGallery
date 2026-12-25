@@ -7,12 +7,18 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use windows::core::HSTRING;
+use windows::core::{GUID, HSTRING};
+use windows::Win32::Foundation::SIZE;
+use windows::Win32::Graphics::Gdi::{DeleteObject, HPALETTE};
+use windows::Win32::Graphics::GdiPlus::{
+    GdipCreateBitmapFromHBITMAP, GdipDisposeImage, GdipSaveImageToFile, GdiplusStartup, GdiplusStartupInput, GpBitmap,
+    Ok as GDIP_OK,
+};
 use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
-    SIGDN_FILESYSPATH,
+    FileOpenDialog, IFileOpenDialog, IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName,
+    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH, SIIGBF_THUMBNAILONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
@@ -131,13 +137,13 @@ pub fn list_drives() -> Vec<Value> {
 }
 
 /// Native "choose folder" dialog, shown on its own STA thread above the app window.
-pub fn pick_folder(initial: &str) -> Option<String> {
+pub fn pick_folder(initial: &str, title: &'static str) -> Option<String> {
     let initial = initial.to_string();
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let _ = dlg.SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-        let _ = dlg.SetTitle(&HSTRING::from("Куда сохранять фото и видео"));
+        let _ = dlg.SetTitle(&HSTRING::from(title));
         if !initial.is_empty() && Path::new(&initial).is_dir() {
             if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(initial.as_str()), None) {
                 let _ = dlg.SetFolder(&item);
@@ -153,6 +159,47 @@ pub fn pick_folder(initial: &str) -> Option<String> {
     .join()
     .ok()
     .flatten()
+}
+
+/// JPEG thumbnail of a file on the PC, made by the Windows shell (the same one Explorer shows): any format
+/// Explorer can preview, EXIF rotation applied. False when Windows has no preview for this file.
+pub fn shell_thumb(path: &Path, out: &Path, size: i32) -> bool {
+    let (path, out) = (HSTRING::from(path.as_os_str()), HSTRING::from(out.as_os_str()));
+    // the shell wants an STA, the server threads are MTA
+    std::thread::spawn(move || unsafe {
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+            return false;
+        }
+        let ok = shell_thumb_sta(&path, &out, size);
+        CoUninitialize();
+        ok
+    })
+    .join()
+    .unwrap_or(false)
+}
+
+fn gdiplus_ready() -> bool {
+    static G: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *G.get_or_init(|| unsafe {
+        let mut token = 0usize;
+        let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+        GdiplusStartup(&mut token, &input, std::ptr::null_mut()) == GDIP_OK
+    })
+}
+
+unsafe fn shell_thumb_sta(path: &HSTRING, out: &HSTRING, size: i32) -> bool {
+    const JPEG: GUID = GUID::from_u128(0x557cf401_1a04_11d3_9a73_0000f81ef32e);
+    let Ok(f) = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(path, None) else { return false };
+    // THUMBNAILONLY: fail instead of returning the file type's icon
+    let Ok(hbm) = f.GetImage(SIZE { cx: size, cy: size }, SIIGBF_THUMBNAILONLY) else { return false };
+    let mut bmp: *mut GpBitmap = std::ptr::null_mut();
+    let mut ok = false;
+    if gdiplus_ready() && GdipCreateBitmapFromHBITMAP(hbm, HPALETTE::default(), &mut bmp) == GDIP_OK {
+        ok = GdipSaveImageToFile(bmp.cast(), out, &JPEG, std::ptr::null()) == GDIP_OK;
+        GdipDisposeImage(bmp.cast());
+    }
+    let _ = DeleteObject(hbm);
+    ok
 }
 
 pub fn explorer_select(p: &Path) {

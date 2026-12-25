@@ -31,6 +31,6 @@ cargo build --release
 
 - `src/wpd.rs` — доступ к телефону через Windows Portable Devices (COM, крейт `windows`).
 - `src/media.rs` — разбор дат из имён файлов, источник, шаблоны путей.
-- `src/sys.rs` — диски, окно выбора папки, Проводник, окно Edge, ffmpeg.
+- `src/sys.rs` — диски, окно выбора папки, Проводник, миниатюры файлов на ПК, окно Edge, ffmpeg.
 - `build.rs` — встраивает иконку и версию в exe.
 - `src/main.rs` — HTTP-сервер (`tiny_http`) с тем же API, что у Python-версии, сканирование, перенос, приём по Wi-Fi.
