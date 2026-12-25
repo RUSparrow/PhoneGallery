@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod media;
+mod net;
 mod sys;
 mod wpd;
 
@@ -21,6 +22,7 @@ use tiny_http::{Header, Request, Response, Server, StatusCode};
 const INDEX_HTML: &str = include_str!("../../static/index.html");
 const APP_JS: &str = include_str!("../../static/app.js");
 const STYLE_CSS: &str = include_str!("../../static/style.css");
+const PHONE_APK: &[u8] = include_bytes!("../../static/PhoneGallery.apk");
 const WIFI_HTML: &str = include_str!("../../static/wifi.html");
 
 // ---------------------------------------------------------------- basics
@@ -115,6 +117,12 @@ fn ledger() -> &'static JsonFile {
     L.get_or_init(|| JsonFile::load(paths().data.join("ledger.json")))
 }
 
+/// Phones paired over Wi-Fi: {phone id: {"name", "key", "host"}}
+fn phones() -> &'static JsonFile {
+    static P: OnceLock<JsonFile> = OnceLock::new();
+    P.get_or_init(|| JsonFile::load(paths().data.join("phones.json")))
+}
+
 fn setting(k: &str) -> String {
     settings().data.lock().unwrap().get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
 }
@@ -129,6 +137,59 @@ fn layout() -> String {
 }
 
 // ---------------------------------------------------------------- device state
+/// A phone on the cable or on Wi-Fi.
+enum Device {
+    Usb(wpd::Device),
+    Net(net::Phone),
+}
+
+enum DevStream<'a> {
+    Usb(wpd::Stream<'a>),
+    Net(net::Body),
+}
+
+impl DevStream<'_> {
+    /// Next chunk; empty slice at the end.
+    fn next_chunk(&mut self) -> Result<&[u8], String> {
+        match self {
+            DevStream::Usb(s) => s.next_chunk(),
+            DevStream::Net(b) => b.next_chunk(),
+        }
+    }
+}
+
+impl Device {
+    fn pnp_id(&self) -> &str {
+        match self {
+            Device::Usb(d) => &d.pnp_id,
+            Device::Net(p) => &p.pnp_id,
+        }
+    }
+    fn close(&self) {
+        match self {
+            Device::Usb(d) => d.close(),
+            Device::Net(p) => p.close(),
+        }
+    }
+    fn open_stream(&self, oid: &str, thumb: bool) -> Result<DevStream<'_>, String> {
+        Ok(match self {
+            Device::Usb(d) => DevStream::Usb(d.open_stream(oid, thumb)?),
+            Device::Net(p) => DevStream::Net(p.open_stream(oid, thumb)?),
+        })
+    }
+    fn read_all(&self, oid: &str, thumb: bool) -> Result<Vec<u8>, String> {
+        let mut s = self.open_stream(oid, thumb)?;
+        let mut out = Vec::new();
+        loop {
+            let ch = s.next_chunk()?;
+            if ch.is_empty() {
+                return Ok(out);
+            }
+            out.extend_from_slice(ch);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Item {
     i: usize,
@@ -160,7 +221,7 @@ impl Item {
 }
 
 struct St {
-    device: Option<Arc<wpd::Device>>,
+    device: Option<Arc<Device>>,
     device_name: String,
     serial: String,
     /// Folder on this PC shown instead of a phone.
@@ -188,16 +249,50 @@ fn state() -> &'static Mutex<St> {
     })
 }
 
-fn device() -> Option<Arc<wpd::Device>> {
+fn device() -> Option<Arc<Device>> {
     state().lock().unwrap().device.clone()
 }
 
 fn serial_from_pnp(pnp: &str) -> String {
+    if net::is_net(pnp) {
+        return pnp.to_string();
+    }
     pnp.split('#').nth(2).unwrap_or(pnp).to_string()
 }
 
+fn open_net_phone(id: &str) -> Result<net::Phone, String> {
+    let known = |k: &str| phones().data.lock().unwrap().get(id).and_then(|p| p[k].as_str()).map(String::from);
+    let key = known("key").ok_or("Этот телефон ещё не подключён по Wi-Fi")?;
+    let dev = net::Phone::open(id, &key).inspect_err(|e| {
+        if e == net::UNPAIRED {
+            phones().data.lock().unwrap().remove(id);
+            phones().save();
+        }
+    })?;
+    if let Some(host) = net::get(id).map(|f| f.addr.ip().to_string()).filter(|h| known("host").as_ref() != Some(h)) {
+        if let Some(p) = phones().data.lock().unwrap().get_mut(id) {
+            p["host"] = json!(host);
+        }
+        phones().save();
+    }
+    Ok(dev)
+}
+
+/// Paired phones that are on the network now, in the form of wpd::list_devices().
+fn net_devices() -> Vec<(String, String)> {
+    let p = phones().data.lock().unwrap();
+    net::fresh().into_iter().filter(|f| p.contains_key(&f.id)).map(|f| (format!("{}{}", net::PREFIX, f.id), net_name(&f))).collect()
+}
+
+fn net_name(f: &net::Found) -> String {
+    format!("📶 {}", f.name)
+}
+
 fn connect(pnp: &str, name: &str) -> Result<(), String> {
-    let dev = Arc::new(wpd::Device::open(pnp)?);
+    let dev = Arc::new(match pnp.strip_prefix(net::PREFIX) {
+        Some(id) => Device::Net(open_net_phone(id)?),
+        None => Device::Usb(wpd::Device::open(pnp)?),
+    });
     {
         let mut s = state().lock().unwrap();
         if let Some(old) = s.device.take() {
@@ -273,9 +368,10 @@ fn start_scan() {
     std::thread::spawn(move || {
         wpd::com_init();
         let t0 = Instant::now();
-        let r = match (&local, &dev) {
+        let r = match (&local, dev.as_deref()) {
             (Some(root), _) => scan_local(root, gen),
-            (None, Some(dev)) => scan(dev, gen),
+            (None, Some(Device::Usb(dev))) => scan(dev, gen),
+            (None, Some(Device::Net(p))) => scan_net(p, gen),
             (None, None) => Ok(()),
         };
         let mut s = state().lock().unwrap();
@@ -378,6 +474,28 @@ fn scan(dev: &wpd::Device, gen: u64) -> Result<(), String> {
     Ok(())
 }
 
+fn scan_net(phone: &net::Phone, gen: u64) -> Result<(), String> {
+    phone.files(|e| match e {
+        net::Entry::Dir(d) => {
+            let mut s = state().lock().unwrap();
+            if s.gen != gen {
+                return false;
+            }
+            let f = s.scan["folders"].as_u64().unwrap_or(0) + 1;
+            s.scan["folders"] = json!(f);
+            s.scan["current"] = json!(d);
+            true
+        }
+        net::Entry::File { id, size, mtime_ms } => {
+            let full = id.split_once(':').map_or("", |x| x.1);
+            let (path, name) = full.rsplit_once('/').unwrap_or(("", full));
+            let Some(kind) = media::kind_of(name, false, false) else { return true };
+            let modified = Local.timestamp_millis_opt(mtime_ms.max(0)).single().map(|d| d.naive_local());
+            add_item(gen, &id, name, size, path, kind, modified)
+        }
+    })
+}
+
 fn visit(dev: &wpd::Device, oid: &str, info: &wpd::Info, path: &str, gen: u64) {
     let name = &info.name;
     if info.ctype == Some(wpd::CT_FOLDER) || info.ctype == Some(wpd::CT_FUNC) {
@@ -412,16 +530,21 @@ fn visit(dev: &wpd::Device, oid: &str, info: &wpd::Info, path: &str, gen: u64) {
     else {
         return;
     };
+    add_item(gen, oid, name, info.size, path, kind, info.modified);
+}
+
+/// false when the list is no longer needed: another device or a rescan.
+fn add_item(gen: u64, oid: &str, name: &str, size: u64, path: &str, kind: &'static str, modified: Option<NaiveDateTime>) -> bool {
     let (date, dsrc) = match media::date_from_name(name) {
         Some(d) => (d, "name"),
-        None => (info.modified.unwrap_or_default(), "mtime"),
+        None => (modified.unwrap_or_default(), "mtime"),
     };
     let mut it = Item {
         i: 0,
         oid: oid.to_string(),
         file: None,
-        name: name.clone(),
-        size: info.size,
+        name: name.to_string(),
+        size,
         path: path.to_string(),
         kind,
         source: media::source_of(path, name),
@@ -431,11 +554,12 @@ fn visit(dev: &wpd::Device, oid: &str, info: &wpd::Info, path: &str, gen: u64) {
     };
     let mut s = state().lock().unwrap();
     if s.gen != gen {
-        return;
+        return false;
     }
     it.i = s.items.len();
     it.copied = copied_path(&s.serial, &it).is_some();
     s.items.push(it);
+    true
 }
 
 fn file_size(p: &Path) -> Option<u64> {
@@ -447,11 +571,16 @@ fn copied_path(serial: &str, it: &Item) -> Option<PathBuf> {
     if let Some(f) = &it.file {
         return f.exists().then(|| f.clone()); // shown from a folder on this PC
     }
-    let led = ledger().data.lock().unwrap().get(serial).and_then(|m| m.get(it.key())).and_then(|v| v.as_str()).map(PathBuf::from);
-    if let Some(p) = led {
-        if p.exists() {
-            return Some(p);
-        }
+    // The same phone has another serial over USB than over Wi-Fi, so for Wi-Fi look at everything copied so far.
+    let led: Vec<PathBuf> = {
+        let (l, key) = (ledger().data.lock().unwrap(), it.key());
+        l.iter()
+            .filter(|(s, _)| *s == serial || net::is_net(serial))
+            .filter_map(|(_, m)| m.get(&key).and_then(|v| v.as_str()).map(PathBuf::from))
+            .collect()
+    };
+    if let Some(p) = led.into_iter().find(|p| p.exists()) {
+        return Some(p);
     }
     let dest = setting("dest");
     if !dest.is_empty() {
@@ -552,10 +681,15 @@ fn get_thumb(it: &Item) -> Option<Vec<u8>> {
     if let Some(f) = &it.file {
         return if local_thumb(it, f, &cp) { fs::read(&cp).ok() } else { None };
     }
-    if it.kind == "image" {
-        let data = device()?.read_all(&it.oid, true).ok().filter(|d| !d.is_empty())?;
-        let _ = fs::write(&cp, &data);
-        return Some(data);
+    if it.kind == "image" || net::is_net(&serial()) {
+        // the app on the phone makes video thumbnails too
+        if let Some(data) = device()?.read_all(&it.oid, true).ok().filter(|d| !d.is_empty()) {
+            let _ = fs::write(&cp, &data);
+            return Some(data);
+        }
+        if it.kind == "image" {
+            return None;
+        }
     }
     let local = copied_path(&serial(), it).or_else(|| vcache_ready(it))?;
     if video_thumb_from_file(&local, &cp, true) {
@@ -574,7 +708,8 @@ fn prepare_video(it: Item) -> Value {
     let i = it.i;
     {
         let mut vp = vprep().lock().unwrap();
-        if copied_path(&serial(), &it).is_some() || vcache_ready(&it).is_some() {
+        // over Wi-Fi seeking works as is
+        if copied_path(&serial(), &it).is_some() || vcache_ready(&it).is_some() || net::is_net(&serial()) {
             let v = json!({"done": it.size, "total": it.size, "state": "ready"});
             vp.insert(i, v.clone());
             return v;
@@ -956,8 +1091,14 @@ fn wifi_handle(mut req: Request) {
     let base = |n: &str| Path::new(n).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let dest = setting("dest");
     if req.method() == &tiny_http::Method::Get {
+        if parts.len() == 3 && parts[2] == "PhoneGallery.apk" {
+            return respond(req, bytes_resp(PHONE_APK.to_vec(), "application/vnd.android.package-archive", false));
+        }
         if parts.len() == 2 {
             return respond(req, bytes_resp(WIFI_HTML.as_bytes().to_vec(), "text/html; charset=utf-8", false));
+        }
+        if parts[2] == "check" && dest.is_empty() {
+            return respond(req, json_resp(&json!({"error": "Сначала выберите на компьютере, куда сохранять"}), 400));
         }
         if parts[2] == "check" {
             let name = base(q.get("name").map(String::as_str).unwrap_or(""));
@@ -1099,6 +1240,17 @@ fn file_resp(path: &Path, ctype: &str, range: Option<&str>) -> Resp {
     Response::new(StatusCode(if partial { 206 } else { 200 }), headers, rd, Some(len as usize), None)
 }
 
+/// Pass a file of a Wi-Fi phone through, a part of it if the browser asked for one (seeking in a video).
+fn phone_resp(p: &net::Phone, it: &Item, range: Option<&str>) -> Result<Resp, String> {
+    let a = p.open_range(&it.oid, range)?;
+    let len = a.headers.get("content-length").and_then(|v| v.parse().ok());
+    let mut headers = vec![hdr("Content-Type", mime_of(&it.name)), hdr("Accept-Ranges", "bytes")];
+    if let Some(r) = a.headers.get("content-range").and_then(|r| Header::from_bytes("Content-Range", r.as_bytes()).ok()) {
+        headers.push(r);
+    }
+    Ok(Response::new(StatusCode(a.code), headers, Box::new(a.body) as Box<dyn Read + Send>, len, None))
+}
+
 fn url_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -1191,12 +1343,12 @@ fn handle_get(path: &str, q: &HashMap<String, String>, range: Option<&str>) -> R
         "/static/wifi.html" => bytes_resp(WIFI_HTML.into(), "text/html; charset=utf-8", false),
         "/api/devices" => {
             let devs: Vec<Value> =
-                // an error means no phone support on this PC: folders still work
-                wpd::list_devices().unwrap_or_default().into_iter().map(|(p, n)| json!({"pnp": p, "name": n})).collect();
+                // an error means no phone support on this PC: folders and Wi-Fi still work
+                wpd::list_devices().unwrap_or_default().into_iter().chain(net_devices()).map(|(p, n)| json!({"pnp": p, "name": n})).collect();
             let folders: Vec<Value> =
                 known_folders().into_iter().map(|p| json!({"name": folder_name(&p), "path": p})).collect();
             let s = state().lock().unwrap();
-            json_resp(&json!({"devices": devs, "connected": s.device.as_ref().map(|d| d.pnp_id.clone()),
+            json_resp(&json!({"devices": devs, "connected": s.device.as_ref().map(|d| d.pnp_id()),
                               "name": s.device_name, "local": s.local, "folders": folders}), 200)
         }
         "/api/state" => {
@@ -1211,6 +1363,14 @@ fn handle_get(path: &str, q: &HashMap<String, String>, range: Option<&str>) -> R
             v["settings"] = Value::Object(settings().data.lock().unwrap().clone());
             v["ffmpeg"] = json!(ffmpeg().is_some());
             json_resp(&v, 200)
+        }
+        "/api/phones" => {
+            let p = phones().data.lock().unwrap();
+            let v: Vec<Value> = net::fresh()
+                .iter()
+                .map(|f| json!({"id": f.id, "pnp": format!("{}{}", net::PREFIX, f.id), "name": f.name, "paired": p.contains_key(&f.id)}))
+                .collect();
+            json_resp(&json!({"phones": v}), 200)
         }
         "/api/copied" => {
             let s = state().lock().unwrap();
@@ -1228,6 +1388,8 @@ fn handle_get(path: &str, q: &HashMap<String, String>, range: Option<&str>) -> R
                 file_resp(&p, mime_of(&it.name), range)
             } else if it.file.is_some() {
                 err_resp(404, "not found") // deleted or moved since the scan
+            } else if let Some(Device::Net(p)) = device().as_deref() {
+                phone_resp(p, &it, range)?
             } else if it.kind == "video" {
                 err_resp(409, "prepare first")
             } else {
@@ -1270,8 +1432,24 @@ fn handle_post(path: &str, body: &Value) -> Result<Resp, String> {
     Ok(match path {
         "/api/connect" => {
             let pnp = s("pnp");
-            let name = wpd::list_devices()?.into_iter().find(|d| d.0 == pnp).map(|d| d.1).unwrap_or_default();
+            let devs = if net::is_net(&pnp) { net_devices() } else { wpd::list_devices()? };
+            let name = devs.into_iter().find(|d| d.0 == pnp).map(|d| d.1).unwrap_or_default();
             connect(&pnp, &name)?;
+            json_resp(&json!({"ok": true}), 200)
+        }
+        "/api/phones/pair" => {
+            let f = match s("id") {
+                id if id.is_empty() => net::ask_host(&s("host"))?,
+                id => net::get(&id).ok_or("Телефон больше не отвечает")?,
+            };
+            let code: String = s("code").chars().filter(char::is_ascii_digit).collect();
+            let key = net::pair(&f, &code, &sys::pc_name())?;
+            phones().data.lock().unwrap().insert(f.id.clone(), json!({"name": f.name, "key": key, "host": f.addr.ip().to_string()}));
+            phones().save();
+            if transfer().lock().unwrap()["state"] == "running" {
+                return Ok(json_resp(&json!({"ok": true, "later": true}), 200)); // do not break the copying
+            }
+            connect(&format!("{}{}", net::PREFIX, f.id), &net_name(&f))?;
             json_resp(&json!({"ok": true}), 200)
         }
         "/api/folder" => {
@@ -1372,12 +1550,7 @@ fn handle_post(path: &str, body: &Value) -> Result<Resp, String> {
             }
             json_resp(&json!({"ok": true}), 200)
         }
-        "/api/wifi/start" => {
-            if setting("dest").is_empty() {
-                return Ok(json_resp(&json!({"error": "Сначала выберите папку назначения"}), 400));
-            }
-            json_resp(&wifi_start()?, 200)
-        }
+        "/api/wifi/start" => json_resp(&wifi_start()?, 200),
         "/api/wifi/stop" => json_resp(&wifi_stop(), 200),
         _ => err_resp(404, "not found"),
     })
@@ -1386,8 +1559,9 @@ fn handle_post(path: &str, body: &Value) -> Result<Resp, String> {
 // ---------------------------------------------------------------- main
 /// A phone on the cable. Memory sticks and card reader slots are listed by WPD too, as
 /// `\\?\swd#wpdbusenum#_??_usbstor#...`, even when the slot is empty.
+/// A paired phone on Wi-Fi counts too.
 fn is_phone(pnp: &str) -> bool {
-    pnp.to_lowercase().starts_with(r"\\?\usb#")
+    pnp.to_lowercase().starts_with(r"\\?\usb#") || net::is_net(pnp)
 }
 
 /// What the device watcher should connect to, given the devices Windows sees now.
@@ -1408,6 +1582,27 @@ fn watch_pick(devs: &[(String, String)], cur: Option<&str>, gone: &mut bool) -> 
     }
 }
 
+/// The cable goes first: it is faster. None when Windows did not answer about the connected phone.
+fn all_devices() -> Option<Vec<(String, String)>> {
+    let usb = match wpd::list_devices() {
+        Ok(d) => d,
+        // no phone support on this PC: Wi-Fi still works
+        Err(_) if !matches!(device().as_deref(), Some(Device::Usb(_))) => vec![],
+        Err(_) => return None,
+    };
+    Some(usb.into_iter().chain(net_devices()).collect())
+}
+
+fn phone_finder() {
+    let pc = sys::pc_name();
+    loop {
+        let known: Vec<String> =
+            phones().data.lock().unwrap().values().filter_map(|p| p["host"].as_str().map(String::from)).collect();
+        net::ask(&pc, &known, Duration::from_secs(1));
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
 /// Connects a phone plugged in after start (not only at start) and reopens one that was replugged.
 fn device_watch() {
     wpd::com_init();
@@ -1421,8 +1616,8 @@ fn device_watch() {
         };
         if in_folder {
             gone = false; // the user is looking at a folder: don't switch away from it
-        } else if let Ok(devs) = wpd::list_devices() {
-            let cur = state().lock().unwrap().device.as_ref().map(|d| d.pnp_id.clone());
+        } else if let Some(devs) = all_devices() {
+            let cur = state().lock().unwrap().device.as_ref().map(|d| d.pnp_id().to_string());
             let busy = transfer().lock().unwrap()["state"] == "running";
             let pick = if busy { None } else { watch_pick(&devs, cur.as_deref(), &mut gone) };
             // a phone that refused to open (locked, still asking about USB mode) is retried every 15 s, not every tick
@@ -1482,6 +1677,7 @@ fn main() {
     };
     log(&format!("PhoneGallery (Rust) on {url}, ffmpeg: {:?}", ffmpeg()));
     LAST_UI.store(now_s(), Ordering::Relaxed);
+    std::thread::spawn(phone_finder);
     std::thread::spawn(device_watch);
     if !std::env::args().any(|a| a == "--no-browser") {
         sys::open_ui(&url, &paths().data);
@@ -1533,7 +1729,12 @@ mod tests {
         let usb = ("\\\\?\\usb#vid_2a70&pid_f003#abc#{6ac27878}".to_string(), "OnePlus 8T".to_string());
         let other = ("\\\\?\\swd#wpdbusenum#e".to_string(), "Photos".to_string());
         let reader = (r"\\?\swd#wpdbusenum#_??_usbstor#disk&ven_generic#1#{6ac27878}".to_string(), "F:\\".to_string());
+        let wifi = ("wifi:abc".to_string(), "📶 OnePlus 8T".to_string());
         let mut gone = false;
+        // the cable is preferred to Wi-Fi, but an open Wi-Fi phone is not swapped for it
+        assert_eq!(watch_pick(&[usb.clone(), wifi.clone()], None, &mut gone), Some(usb.clone()));
+        assert_eq!(watch_pick(&[wifi.clone()], None, &mut gone), Some(wifi.clone()));
+        assert_eq!(watch_pick(&[usb.clone(), wifi.clone()], Some(&wifi.0), &mut gone), None);
         // an empty card reader slot is not a phone, even when listed first
         assert_eq!(watch_pick(&[reader.clone()], None, &mut gone), None);
         assert_eq!(watch_pick(&[reader.clone(), usb.clone()], None, &mut gone), Some(usb.clone()));

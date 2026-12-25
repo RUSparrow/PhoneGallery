@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import comtypes
 
 import media
+import netphone
 import shellthumb
 import wpd
 
@@ -114,6 +115,10 @@ settings.data.setdefault("layout", "month")
 ledger = JsonFile(LEDGER_FILE, {})  # {device_serial: {"name|size": "C:\\path"}}
 
 
+phones = JsonFile(os.path.join(DATA_DIR, "phones.json"), {})  # {phone id: {"name", "key", "host"}}, paired over Wi-Fi
+finder = netphone.Finder()
+
+
 def item_key(it):
     return f"{it['name']}|{it['size']}"
 
@@ -136,15 +141,45 @@ S = State()
 
 
 def serial_from_pnp(pnp):
+    if netphone.is_net(pnp):
+        return pnp
     parts = pnp.split("#")
     return parts[2] if len(parts) > 2 else pnp
 
 
+def open_net_phone(pnp):
+    pid = pnp[len(netphone.PREFIX):]
+    known = phones.data.get(pid)
+    if not known:
+        raise netphone.PhoneError("Этот телефон ещё не подключён по Wi-Fi")
+    try:
+        dev = netphone.NetPhone(finder, pid, known["key"])
+    except netphone.Unpaired:
+        phones.data.pop(pid, None)
+        phones.save()
+        raise
+    host = finder.get(pid)["host"]
+    if known.get("host") != host:
+        known["host"] = host
+        phones.save()
+    return dev
+
+
+def net_devices():
+    """Paired phones that are on the network now, in the form of wpd.list_devices()."""
+    return [(netphone.PREFIX + p["id"], "📶 " + p["name"]) for p in finder.fresh() if p["id"] in phones.data]
+
+
+def all_devices():
+    return wpd.list_devices() + net_devices()
+
+
 def connect(pnp, name):
+    net = open_net_phone(pnp) if netphone.is_net(pnp) else None  # may take seconds: not under the lock
     with S.lock:
         if S.device:
             S.device.close()
-        S.device = wpd.Device(pnp, name)
+        S.device = net or wpd.Device(pnp, name)
         S.device_name = name
         S.serial = serial_from_pnp(pnp)
         S.local = None
@@ -198,7 +233,8 @@ def start_scan():
         S.scan.update(state="idle", folders=0, current="", error=None, started=0)
         return
     S.scan.update(state="scanning", folders=0, current="", error=None, started=time.time())
-    threading.Thread(target=_scan_local if S.local else _scan, args=(gen,), daemon=True).start()
+    scan = _scan_local if S.local else _scan_net if netphone.is_net(S.device.pnp_id) else _scan
+    threading.Thread(target=scan, args=(gen,), daemon=True).start()
 
 
 def _scan_local(gen):
@@ -278,6 +314,28 @@ def _scan(gen):
             S.scan.update(state="error", error=str(e))
 
 
+def _scan_net(gen):
+    try:
+        for kind, *v in S.device.files():
+            if S.scan_gen != gen:
+                return
+            if kind == "dir":
+                S.scan["folders"] += 1
+                S.scan["current"] = v[0]
+                continue
+            oid, size, ms = v
+            path, _, name = oid.partition(":")[2].rpartition("/")
+            k = media.kind_of(name)
+            if k:
+                _add(gen, oid, name, size, path, k, datetime.datetime.fromtimestamp(max(ms, 0) / 1000))
+        if S.scan_gen == gen:
+            S.scan.update(state="done", current="")
+            log(f"Wi-Fi scan done: {len(S.items)} items in {time.time() - S.scan['started']:.1f}s")
+    except Exception as e:
+        if S.scan_gen == gen:
+            S.scan.update(state="error", error=str(e))
+
+
 def _visit(dev, oid, info, path, gen, multi=None):
     name = info["name"] or ""
     if info["ctype"] == wpd.CT_FOLDER or info["ctype"] == wpd.CT_FUNC:
@@ -299,15 +357,18 @@ def _visit(dev, oid, info, path, gen, multi=None):
     if name.startswith(".") or not info["size"]:
         return  # .trashed-*, .pending-*, empty
     kind = media.kind_of(name, info["ctype"] == wpd.CT_IMAGE, info["ctype"] == wpd.CT_VIDEO)
-    if not kind:
-        return
+    if kind:
+        _add(gen, oid, name, info["size"], path, kind, info["modified"])
+
+
+def _add(gen, oid, name, size, path, kind, modified):
     dt = media.date_from_name(name)
     dsrc = "name"
     if not dt:
-        dt = info["modified"] or datetime.datetime(1970, 1, 1)
+        dt = modified or datetime.datetime(1970, 1, 1)
         dsrc = "mtime"
     it = {
-        "oid": oid, "name": name, "size": info["size"], "path": path, "kind": kind,
+        "oid": oid, "name": name, "size": size, "path": path, "kind": kind,
         "source": media.source_of(path, name), "date": dt.replace(microsecond=0).isoformat(), "dsrc": dsrc,
     }
     with S.lock:
@@ -322,9 +383,12 @@ def copied_path(it):
     """Where this item already lives on the PC (ledger or expected destination), else None."""
     if it.get("file"):  # shown from a folder on this PC
         return it["file"] if os.path.exists(it["file"]) else None
-    p = ledger.data.get(S.serial, {}).get(item_key(it))
-    if p and os.path.exists(p):
-        return p
+    # The same phone has another serial over USB than over Wi-Fi, so for Wi-Fi look at everything copied so far.
+    serials = list(ledger.data) if netphone.is_net(S.serial) else [S.serial]
+    for s in serials:
+        p = ledger.data.get(s, {}).get(item_key(it))
+        if p and os.path.exists(p):
+            return p
     dest = settings.data.get("dest")
     if dest:
         cand = os.path.join(dest, media.dest_rel_path(it, settings.data.get("layout", "month")))
@@ -390,7 +454,7 @@ def get_thumb(it):
             return None
         with open(cp, "rb") as f:
             return f.read()
-    if it["kind"] == "image":
+    if it["kind"] == "image" or netphone.is_net(S.serial):  # the app on the phone makes video thumbnails too
         try:
             data = S.device.read_all(it["oid"], thumb=True)
             if data:
@@ -399,7 +463,8 @@ def get_thumb(it):
                 return data
         except Exception:
             pass
-        return None
+        if it["kind"] == "image":
+            return None
     # video: only possible from a local copy (phones don't expose video thumbnails over MTP)
     local = copied_path(it) or vcache_ready(it)
     if local and video_thumb_from_file(local, cp):
@@ -424,7 +489,7 @@ VPREP = {}  # i -> {"done": bytes, "total": bytes, "state": "..."}
 def prepare_video(it):
     """Make a local copy of a video so the browser can play/seek it (MTP streams can't seek)."""
     i = it["i"]
-    if copied_path(it) or vcache_ready(it):
+    if copied_path(it) or vcache_ready(it) or netphone.is_net(S.serial):  # over Wi-Fi seeking works as is
         VPREP[i] = {"done": it["size"], "total": it["size"], "state": "ready"}
         return
     if VPREP.get(i, {}).get("state") == "loading":
@@ -726,6 +791,25 @@ class Base(BaseHTTPRequestHandler):
                     return
                 left -= len(ch)
 
+    def send_from_phone(self, it):
+        """Pass a file of a Wi-Fi phone through, a part of it if the browser asked for one (seeking in a video)."""
+        r = S.device.open_range(it["oid"], self.headers.get("Range"))
+        try:
+            self.send_response(r.status)
+            for h in ("Content-Length", "Content-Range"):
+                if r.getheader(h):
+                    self.send_header(h, r.getheader(h))
+            self.send_header("Content-Type", mime_of(it["name"]))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            shutil.copyfileobj(r, self.wfile, 1 << 18)
+            if r.length:
+                self.close_connection = True  # the phone vanished half-way: the browser must not wait for the rest
+        except OSError:
+            self.close_connection = True
+        finally:
+            r.conn.close()
+
     def read_json(self):
         n = int(self.headers.get("Content-Length") or 0)
         return json.loads(self.rfile.read(n) or b"{}") if n else {}
@@ -778,7 +862,8 @@ class Handler(Base):
                 try:
                     devs = [{"pnp": a, "name": b} for a, b in wpd.list_devices()]
                 except Exception:
-                    devs = []  # no phone support on this PC: folders still work
+                    devs = []  # no phone support on this PC: folders and Wi-Fi still work
+                devs += [{"pnp": a, "name": b} for a, b in net_devices()]
                 return self.send_json({"devices": devs, "connected": S.device.pnp_id if S.device else None,
                                        "name": S.device_name, "local": S.local,
                                        "folders": [{"path": f, "name": folder_name(f)} for f in known_folders()]})
@@ -790,6 +875,10 @@ class Handler(Base):
                             "gen": S.scan_gen, "device": S.device_name, "local": S.local}
                 return self.send_json({**head, "settings": settings.data,
                                        "ffmpeg": bool(FFMPEG)})
+            if p == "/api/phones":
+                return self.send_json({"phones": [
+                    {"id": f["id"], "pnp": netphone.PREFIX + f["id"], "name": f["name"], "paired": f["id"] in phones.data}
+                    for f in sorted(finder.fresh(), key=lambda f: f["name"])]})
             if p == "/api/copied":
                 return self.send_json({"copied": [it["i"] for it in S.items if it.get("copied")]})
             if p == "/api/thumb":
@@ -809,6 +898,8 @@ class Handler(Base):
                     return self.send_file(local, mime_of(it["name"]))
                 if it.get("file"):
                     return self.send_error(404)  # deleted or moved since the scan
+                if netphone.is_net(S.serial):
+                    return self.send_from_phone(it)
                 if it["kind"] == "video":
                     return self.send_error(409, "prepare first")
                 data = S.device.read_all(it["oid"])
@@ -840,8 +931,20 @@ class Handler(Base):
         try:
             body = self.read_json()
             if p == "/api/connect":
-                devs = dict(wpd.list_devices())
+                devs = dict(net_devices() if netphone.is_net(body["pnp"]) else wpd.list_devices())
                 connect(body["pnp"], devs.get(body["pnp"], ""))
+                return self.send_json({"ok": True})
+            if p == "/api/phones/pair":
+                f = finder.get(body["id"]) if body.get("id") else finder.ask_host(body.get("host") or "")
+                if not f:
+                    raise netphone.PhoneError("Телефон больше не отвечает")
+                code = "".join(ch for ch in str(body.get("code") or "") if ch.isdigit())
+                key = netphone.pair(f, code, socket.gethostname())
+                phones.data[f["id"]] = {"name": f["name"], "key": key, "host": f["host"]}
+                phones.save()
+                if T.st.get("state") == "running":
+                    return self.send_json({"ok": True, "later": True})  # do not break the copying
+                connect(netphone.PREFIX + f["id"], "📶 " + f["name"])
                 return self.send_json({"ok": True})
             if p == "/api/folder":
                 path = body.get("path")
@@ -904,12 +1007,12 @@ class Handler(Base):
                     os.startfile(target)
                 return self.send_json({"ok": True})
             if p == "/api/wifi/start":
-                if not settings.data.get("dest"):
-                    return self.send_json({"error": "Сначала выберите папку назначения"}, 400)
                 return self.send_json(wifi_start())
             if p == "/api/wifi/stop":
                 return self.send_json(wifi_stop())
             return self.send_error(404)
+        except netphone.PhoneError as e:
+            self.send_json({"error": str(e)}, 502)
         except Exception as e:
             traceback.print_exc()
             self.send_json({"error": str(e)}, 500)
@@ -930,6 +1033,10 @@ class WifiHandler(Base):
         if len(parts) == 2:
             with open(os.path.join(STATIC, "wifi.html"), "rb") as f:
                 return self.send_bytes(f.read(), "text/html; charset=utf-8", cache=False)
+        if parts[2] == "PhoneGallery.apk":
+            return self.send_file(os.path.join(STATIC, "PhoneGallery.apk"), "application/vnd.android.package-archive")
+        if not settings.data.get("dest"):
+            return self.send_json({"error": "Сначала выберите на компьютере, куда сохранять"}, 400)
         if parts[2] == "check":
             name = os.path.basename(q.get("name", [""])[0])
             size = int(q.get("size", ["0"])[0])
@@ -957,7 +1064,7 @@ class WifiHandler(Base):
 
     def do_POST(self):
         ok, parts = self._ok()
-        if not ok or len(parts) < 3 or parts[2] != "upload":
+        if not ok or len(parts) < 3 or parts[2] != "upload" or not settings.data.get("dest"):
             return self.send_error(404)
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         name = os.path.basename(q.get("name", ["file"])[0]).strip() or "file"
@@ -1030,8 +1137,8 @@ def open_ui(url):
 
 def is_phone(pnp):
     """A phone on the cable. Memory sticks and card reader slots are listed by WPD too, as
-    \\\\?\\swd#wpdbusenum#_??_usbstor#..., even when the slot is empty."""
-    return pnp.lower().startswith("\\\\?\\usb#")
+    \\\\?\\swd#wpdbusenum#_??_usbstor#..., even when the slot is empty. A paired phone on Wi-Fi counts too."""
+    return pnp.lower().startswith("\\\\?\\usb#") or netphone.is_net(pnp)
 
 
 def watch_pick(devs, cur, gone):
@@ -1054,9 +1161,10 @@ def device_watch():
     first = True
     while True:
         try:
-            devs = wpd.list_devices()
+            devs = all_devices()  # the cable goes first: it is faster
         except Exception:
-            devs = None
+            # no phone support on this PC: Wi-Fi still works
+            devs = net_devices() if S.device is None or netphone.is_net(S.device.pnp_id) else None
         if S.local and not S.local_auto:
             devs, gone = None, False  # the user is looking at a folder: don't switch away from it
         if devs is not None:
@@ -1083,6 +1191,15 @@ def device_watch():
         time.sleep(3)
 
 
+def phone_finder():
+    while True:
+        try:
+            finder.ask([p.get("host") for p in list(phones.data.values()) if p.get("host")])
+        except Exception as e:
+            log("phone search failed", e)
+        time.sleep(2)
+
+
 def watchdog(srv):
     """Exit when the UI window has been closed for a while and nothing is running."""
     while True:
@@ -1105,6 +1222,7 @@ def main():
         return
     srv.daemon_threads = True
     log("PhoneGallery on", url, "ffmpeg:", FFMPEG or "not found")
+    threading.Thread(target=phone_finder, daemon=True).start()
     threading.Thread(target=device_watch, daemon=True).start()
     if "--no-browser" not in sys.argv:
         open_ui(url)
