@@ -16,6 +16,10 @@ use windows::Win32::Graphics::GdiPlus::{
     GdipCreateBitmapFromHBITMAP, GdipDisposeImage, GdipSaveImageToFile, GdiplusStartup, GdiplusStartupInput, GpBitmap,
     Ok as GDIP_OK,
 };
+use windows::Win32::Networking::WinHttp::*;
+use windows::Win32::Security::Cryptography::{
+    BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData, BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE,
+};
 use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{
@@ -377,4 +381,87 @@ pub fn token() -> String {
 
 pub fn ct_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// GET over WinHTTP (follows redirects, but never from https to http). The body goes to `on_chunk` piece by piece.
+pub fn http_get(url: &str, agent: &str, on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+    struct H(*mut core::ffi::c_void);
+    impl Drop for H {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+    let h = |p: *mut core::ffi::c_void| if p.is_null() { Err(windows::core::Error::from_win32().message()) } else { Ok(H(p)) };
+    let err = |e: windows::core::Error| e.message();
+    let (secure, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+        (Some(r), _) => (true, r),
+        (_, Some(r)) => (false, r),
+        _ => return Err("неверный адрес".into()),
+    };
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (host, port) = match host.split_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().map_err(|e| e.to_string())?),
+        None => (host, if secure { 443 } else { 80 }),
+    };
+    unsafe {
+        let ses = h(WinHttpOpen(&HSTRING::from(agent), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
+        WinHttpSetTimeouts(ses.0, 15_000, 15_000, 30_000, 30_000).map_err(err)?;
+        let con = h(WinHttpConnect(ses.0, &HSTRING::from(host), port, 0))?;
+        let flags = if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let path = HSTRING::from(if path.is_empty() { "/" } else { path });
+        let req = h(WinHttpOpenRequest(con.0, windows::core::w!("GET"), &path, PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags))?;
+        WinHttpSendRequest(req.0, None, None, 0, 0, 0).map_err(err)?;
+        WinHttpReceiveResponse(req.0, std::ptr::null_mut()).map_err(err)?;
+        let (mut code, mut len) = (0u32, 4u32);
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut code as *mut u32).cast()),
+            &mut len,
+            std::ptr::null_mut(),
+        )
+        .map_err(err)?;
+        if code != 200 {
+            return Err(format!("сервер ответил {code}"));
+        }
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let mut n = 0u32;
+            WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n).map_err(err)?;
+            if n == 0 {
+                return Ok(());
+            }
+            on_chunk(&buf[..n as usize])?;
+        }
+    }
+}
+
+/// SHA-256 from Windows (BCrypt).
+pub struct Sha256(BCRYPT_HASH_HANDLE);
+
+impl Sha256 {
+    pub fn new() -> Result<Sha256, String> {
+        let mut h = BCRYPT_HASH_HANDLE::default();
+        unsafe { BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut h, None, None, 0) }.ok().map_err(|e| e.message())?;
+        Ok(Sha256(h))
+    }
+    pub fn update(&mut self, data: &[u8]) -> Result<(), String> {
+        unsafe { BCryptHashData(self.0, data, 0) }.ok().map_err(|e| e.message())
+    }
+    pub fn finish(self) -> Result<String, String> {
+        let mut out = [0u8; 32];
+        unsafe { BCryptFinishHash(self.0, &mut out, 0) }.ok().map_err(|e| e.message())?;
+        Ok(out.iter().map(|b| format!("{b:02x}")).collect())
+    }
+}
+
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = BCryptDestroyHash(self.0);
+        }
+    }
 }
