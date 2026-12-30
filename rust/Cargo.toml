@@ -9,13 +9,16 @@ name = "PhoneGallery"
 path = "src/main.rs"
 
 [dependencies]
-tiny_http = "0.12"
+tiny_http = "0.12.2"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 getrandom = "0.2"
+# the phone over Wi-Fi: TLS, and HMAC for pairing
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+ring = "0.17"
 
 # `#[implement]` expands to paths in this crate
 windows-core = "0.58"

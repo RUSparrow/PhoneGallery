@@ -2,10 +2,18 @@
 
 NetPhone has the same reading methods as wpd.Device, so the rest of the program does not care
 how the phone is connected. Its "pnp id" is "wifi:<id of the app on that phone>".
+
+Everything goes over TLS. Anybody in the network can claim to be the phone, so a paired phone is known by the
+fingerprint of its certificate: it is checked before the key or anything else is sent. How the fingerprint is
+learned with the code from the phone's screen is described in android/src/app/phonegallery/phone/Server.java.
 """
+import hashlib
+import hmac
 import http.client
 import json
+import secrets
 import socket
+import ssl
 import threading
 import time
 import urllib.parse
@@ -13,6 +21,7 @@ import urllib.parse
 PREFIX = "wifi:"
 PORT = 8767
 ASK = b"PHONEGALLERY?"
+CODE_BITS = 20
 FRESH = 12  # a phone that has not answered for this many seconds is considered gone
 
 
@@ -28,13 +37,47 @@ class Unpaired(PhoneError):
     """The phone no longer accepts our key."""
 
 
-def _request(host, port, method, path, query=None, key=None, headers=None, timeout=15):
-    """Open response of the phone; the caller must close resp.conn."""
+OLD_APP = ("На телефоне старая версия приложения PhoneGallery. Наведите камеру телефона на QR-код в окне «Wi-Fi» "
+           "и установите новую.")
+NOT_THE_PHONE = "По адресу телефона отвечает другое устройство. Если вы переустановили приложение, подключите телефон заново."
+
+
+def _tls():
+    c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    c.minimum_version = ssl.TLSVersion.TLSv1_3
+    c.check_hostname = False
+    c.verify_mode = ssl.CERT_NONE  # the certificate is self-signed: its fingerprint is compared instead
+    return c
+
+
+TLS = _tls()
+
+
+def _fingerprint(sock):
+    return hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest()
+
+
+class _Connection(http.client.HTTPSConnection):
+    """`fp`: fingerprint of the only certificate to talk to, None for any (nothing secret may be sent then)."""
+
+    def __init__(self, host, port, fp, timeout):
+        super().__init__(host, port, timeout=timeout, context=TLS)
+        self.fp = fp
+
+    def connect(self):
+        super().connect()
+        if self.fp is not None and not hmac.compare_digest(_fingerprint(self.sock), self.fp):
+            self.close()
+            raise PhoneError(NOT_THE_PHONE)
+
+
+def _request(host, port, method, path, query=None, access=None, headers=None, timeout=15):
+    """Open response of the phone; the caller must close resp.conn. `access`: {"key", "fp"} from pairing."""
     url = path + ("?" + urllib.parse.urlencode(query) if query else "")
     h = dict(headers or {})
-    if key:
-        h["Authorization"] = "Bearer " + key
-    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    if access:
+        h["Authorization"] = "Bearer " + access["key"]
+    conn = _Connection(host, port, access["fp"] if access else None, timeout)
     try:
         conn.request(method, url, headers=h)
         resp = conn.getresponse()
@@ -56,8 +99,8 @@ def _request(host, port, method, path, query=None, key=None, headers=None, timeo
     return resp
 
 
-def _json(host, port, method, path, query=None, key=None, timeout=15):
-    r = _request(host, port, method, path, query, key, timeout=timeout)
+def _json(host, port, method, path, timeout=15):
+    r = _request(host, port, method, path, timeout=timeout)
     try:
         return json.loads(r.read())
     finally:
@@ -66,7 +109,7 @@ def _json(host, port, method, path, query=None, key=None, timeout=15):
 
 # ---------------------------------------------------------------- who is on the network
 class Finder:
-    """Phones that answered lately: {id: {"id", "name", "host", "port", "seen"}}."""
+    """Phones that answered lately: {id: {"id", "name", "host", "port", "tls", "seen"}}."""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -76,7 +119,7 @@ class Finder:
         if info.get("app") != "PhoneGallery" or not info.get("id"):
             return None
         p = {"id": str(info["id"]), "name": str(info.get("name") or "Телефон"), "host": host,
-             "port": int(info.get("port") or PORT), "seen": time.time()}
+             "port": int(info.get("port") or PORT), "tls": info.get("tls") is True, "seen": time.time()}
         with self.lock:
             self.phones[p["id"]] = p
         return p
@@ -137,17 +180,73 @@ class Finder:
             return dict(p) if p else None
 
 
+def _proof(nonce, who, i, bit, fp):
+    return hmac.new(nonce.encode(), f"{who}:{i}:{bit}:{fp}".encode(), hashlib.sha256).hexdigest()
+
+
+_spent = set()  # codes that must not be used again: a part of them may be known to somebody else
+
+
 def pair(phone, code, pc):
-    """Exchange the code on the phone's screen for a permanent key."""
-    return _json(phone["host"], phone["port"], "POST", "/pair", {"code": code, "pc": pc})["key"]
+    """Prove to the phone that we know the code on its screen, and let the phone prove the same.
+    Returns {"key", "fp"}. The code itself is never sent."""
+    if not phone["tls"]:
+        raise PhoneError(OLD_APP)
+    if len(code) != 6 or not (code.isascii() and code.isdigit()):
+        raise PhoneError("Введите 6 цифр с экрана телефона.")
+    if code in _spent:
+        raise PhoneError("Этот код уже использован. Введите новый с экрана телефона. "
+                         "Если он не изменился, выключите и снова включите доступ в приложении.")
+    try:
+        with socket.create_connection((phone["host"], phone["port"]), timeout=15) as raw, TLS.wrap_socket(raw) as s:
+            return _pair(s, int(code), code, pc)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise PhoneError("нет связи с телефоном по Wi-Fi") from e
+
+
+def _pair(s, bits, code, pc):
+    fp = _fingerprint(s)
+    f = s.makefile("rb")
+
+    def send(line):
+        s.sendall((line + "\n").encode())
+
+    def receive():
+        line = f.readline(16384).decode().strip()
+        if line.startswith("{"):
+            d = json.loads(line)
+            if d.get("error"):
+                raise PhoneError(str(d["error"]))
+        elif not line:
+            raise ConnectionError("cut off")
+        return line
+
+    s.sendall(f"POST /pair?{urllib.parse.urlencode({'pc': pc})} HTTP/1.1\r\nConnection: close\r\n\r\n".encode())
+    status = f.readline(16384).split()
+    while f.readline(16384).strip():
+        pass
+    if status[1:2] != [b"200"]:
+        receive()
+        raise ConnectionError("not a phone")
+    for i in range(CODE_BITS):
+        bit = bits >> i & 1
+        nonce = secrets.token_hex(32)
+        send(_proof(nonce, "pc", i, bit, fp))
+        theirs = receive()
+        _spent.add(code)
+        send(nonce)
+        if not hmac.compare_digest(_proof(receive(), "phone", i, bit, fp).encode(), theirs.encode()):
+            raise PhoneError("Отвечает не ваш телефон: он не знает код с экрана. Подключение отменено. "
+                             "Проверьте, что вы в своей сети Wi-Fi, затем выключите и снова включите доступ в приложении.")
+    return {"key": str(json.loads(receive())["key"]), "fp": fp}
 
 
 # ---------------------------------------------------------------- a connected phone
 class NetPhone:
-    def __init__(self, finder, pid, key):
+    def __init__(self, finder, pid, access):
         self.finder = finder
         self.pid = pid
-        self.key = key
+        self.access = access  # {"key", "fp"}
         self.pnp_id = PREFIX + pid
         self.closed = False
         self._call("GET", "/check").conn.close()  # is the phone there and the key still good?
@@ -159,7 +258,7 @@ class NetPhone:
         p = self.finder.get(self.pid)  # the address may change while connected
         if not p or self.closed:
             raise PhoneError("нет связи с телефоном по Wi-Fi")
-        return _request(p["host"], p["port"], method, path, query, self.key, headers)
+        return _request(p["host"], p["port"], method, path, query, self.access, headers)
 
     def files(self):
         """("dir", path) while the phone walks its folders, ("file", id, size, mtime in ms) for each photo and video,

@@ -9,6 +9,7 @@ final class DesktopPhone implements Server.Host {
     private final File root;
     private final java.util.Set<String> keys = Collections.synchronizedSet(new java.util.HashSet<String>());
     private Server server;
+    private Identity me;
 
     private DesktopPhone(File root) {
         this.root = root;
@@ -16,6 +17,11 @@ final class DesktopPhone implements Server.Host {
 
     public static void main(String[] a) throws Exception {
         DesktopPhone p = new DesktopPhone(new File(a[0]));
+        // through the saved form, as on a real phone; a third argument is a file to keep it in
+        File id = a.length > 2 ? new File(a[2]) : null;
+        String saved = id != null && id.exists() ? new String(Files.readAllBytes(id.toPath()), "UTF-8") : Identity.create().save();
+        if (id != null) Files.write(id.toPath(), saved.getBytes("UTF-8"));
+        p.me = Identity.load(saved);
         p.server = new Server(p);
         p.server.start(Integer.parseInt(a[1]));
         p.changed();
@@ -26,6 +32,8 @@ final class DesktopPhone implements Server.Host {
     public String name() { return "Тестовый \"телефон\" 📱"; }
 
     public String version() { return "test"; }
+
+    public Identity identity() { return me; }
 
     public MediaFiles files() { return new MediaFiles(Collections.singletonList(root)); }
 

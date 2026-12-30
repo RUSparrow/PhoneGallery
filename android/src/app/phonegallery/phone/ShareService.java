@@ -24,6 +24,7 @@ import android.util.Size;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -170,6 +171,22 @@ public final class ShareService extends Service implements Server.Host {
             prefs(this).edit().putString("id", id).apply();
         }
         return id;
+    }
+
+    /** Kept in the app's private storage, like the keys of the PCs. */
+    @Override
+    public synchronized Identity identity() throws GeneralSecurityException {
+        String saved = prefs(this).getString("identity", null);
+        if (saved != null) {
+            try {
+                return Identity.load(saved);
+            } catch (GeneralSecurityException e) {
+                e.printStackTrace(); // damaged: PCs will have to be paired again
+            }
+        }
+        Identity me = Identity.create();
+        prefs(this).edit().putString("identity", me.save()).apply();
+        return me;
     }
 
     @Override
