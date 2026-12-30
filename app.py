@@ -40,7 +40,7 @@ for _d in (DATA_DIR, THUMB_DIR, VCACHE_DIR):
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 LEDGER_FILE = os.path.join(DATA_DIR, "ledger.json")
 
-VERSION = "0.5.0"  # the same as in rust/Cargo.toml
+VERSION = "0.6.0"  # the same as in rust/Cargo.toml
 PORT = int(os.environ.get("PHONEGALLERY_PORT", "8765"))
 WIFI_PORT = PORT + 1
 
