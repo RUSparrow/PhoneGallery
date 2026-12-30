@@ -40,7 +40,7 @@ for _d in (DATA_DIR, THUMB_DIR, VCACHE_DIR):
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 LEDGER_FILE = os.path.join(DATA_DIR, "ledger.json")
 
-VERSION = "0.5.0"  # the same as in rust/Cargo.toml
+VERSION = "0.6.0"  # the same as in rust/Cargo.toml
 PORT = int(os.environ.get("PHONEGALLERY_PORT", "8765"))
 WIFI_PORT = PORT + 1
 
@@ -118,7 +118,7 @@ settings.data.setdefault("layout", "month")
 ledger = JsonFile(LEDGER_FILE, {})  # {device_serial: {"name|size": "C:\\path"}}
 
 
-phones = JsonFile(os.path.join(DATA_DIR, "phones.json"), {})  # {phone id: {"name", "key", "host"}}, paired over Wi-Fi
+phones = JsonFile(os.path.join(DATA_DIR, "phones.json"), {})  # {phone id: {"name", "key", "fp", "host"}}, paired over Wi-Fi
 finder = netphone.Finder()
 
 
@@ -150,13 +150,20 @@ def serial_from_pnp(pnp):
     return parts[2] if len(parts) > 2 else pnp
 
 
+def paired(pid):
+    """What is needed to talk to a phone, None if it is not paired. A phone paired before 0.6 has no "fp":
+    its key was sent in the open to whoever answered, so it is not used any more."""
+    p = phones.data.get(pid)
+    return p if p and p.get("key") and p.get("fp") else None
+
+
 def open_net_phone(pnp):
     pid = pnp[len(netphone.PREFIX):]
-    known = phones.data.get(pid)
+    known = paired(pid)
     if not known:
         raise netphone.PhoneError("Этот телефон ещё не подключён по Wi-Fi")
     try:
-        dev = netphone.NetPhone(finder, pid, known["key"])
+        dev = netphone.NetPhone(finder, pid, known)
     except netphone.Unpaired:
         phones.data.pop(pid, None)
         phones.save()
@@ -170,7 +177,7 @@ def open_net_phone(pnp):
 
 def net_devices():
     """Paired phones that are on the network now, in the form of wpd.list_devices()."""
-    return [(netphone.PREFIX + p["id"], "📶 " + p["name"]) for p in finder.fresh() if p["id"] in phones.data]
+    return [(netphone.PREFIX + p["id"], "📶 " + p["name"]) for p in finder.fresh() if paired(p["id"])]
 
 
 def all_devices():
@@ -763,9 +770,37 @@ class Wifi:
         self.token = None
         self.received = []
         self.active = {}
+        self.last_use = 0.0  # when a phone last used the link
 
 
 W = Wifi()
+
+
+WIFI_SPARE = 200 << 20  # room left on the disk after a received file
+# receiving is turned off by itself after this many seconds without use
+WIFI_IDLE = int(os.environ.get("PHONEGALLERY_WIFI_IDLE") or 30 * 60)
+
+
+def wifi_timer(srv):
+    while W.server is srv:
+        time.sleep(min(WIFI_IDLE, 10))
+        if W.server is srv and not W.active and time.time() - W.last_use >= WIFI_IDLE:
+            log("Wi-Fi receiving is off: nobody used it")
+            wifi_stop()
+
+
+def wifi_refuse(name, size, dest):
+    """Why a file cannot be received, or None."""
+    if not media.receivable(name):
+        return "можно отправлять только фото и видео"
+    d = os.path.abspath(dest)
+    while not os.path.isdir(d) and os.path.dirname(d) != d:
+        d = os.path.dirname(d)  # the folder is created when the first file comes
+    try:
+        free = shutil.disk_usage(d).free
+    except OSError:
+        free = 0
+    return "на диске компьютера не хватает места" if free < size + WIFI_SPARE else None
 
 
 def lan_ip():
@@ -784,7 +819,10 @@ def wifi_start():
         W.token = secrets.token_urlsafe(6)
         W.server = ThreadingHTTPServer(("0.0.0.0", WIFI_PORT), WifiHandler)
         W.server.daemon_threads = True
+        W.last_use = time.time()
         threading.Thread(target=W.server.serve_forever, daemon=True).start()
+        threading.Thread(target=wifi_timer, args=(W.server,), daemon=True).start()
+    W.last_use = time.time()
     url = f"http://{lan_ip()}:{WIFI_PORT}/w/{W.token}"
     try:
         import segno
@@ -798,7 +836,13 @@ def wifi_stop():
     if W.server:
         srv = W.server
         W.server = None
-        threading.Thread(target=srv.shutdown, daemon=True).start()
+        W.token = None  # a phone that is still connected must not go on
+
+        def close():
+            srv.shutdown()
+            srv.server_close()  # free the port: receiving may be turned on again
+
+        threading.Thread(target=close, daemon=True).start()
     return {"on": False}
 
 
@@ -848,6 +892,10 @@ def pick_folder(initial, title="Куда сохранять фото и виде
 class Base(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def end_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        super().end_headers()
+
     def log_message(self, fmt, *args):
         pass
 
@@ -860,12 +908,14 @@ class Base(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def send_bytes(self, data, ctype, cache=True):
+    def send_bytes(self, data, ctype, cache=True, csp=None):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         if cache:
             self.send_header("Cache-Control", "max-age=3600")
+        if csp:
+            self.send_header("Content-Security-Policy", csp)
         self.end_headers()
         self.wfile.write(data)
 
@@ -948,10 +998,19 @@ def mime_of(name):
             ".webm": "video/webm", ".mkv": "video/x-matroska", ".avi": "video/x-msvideo"}.get(ext, "application/octet-stream")
 
 
+# The page runs only its own scripts, whatever gets into it. The same in rust/src/main.rs.
+CSP = ("default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; "
+       "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+
+
 class Handler(Base):
     def _own_page(self):
-        """Requests that change something are only taken from this program's window. Otherwise any site opened
-        in a browser on this PC could post to 127.0.0.1 and delete files."""
+        """Requests are only taken from this program's window. Otherwise any site opened in a browser on this PC could
+        post to 127.0.0.1 and delete files, or point its own name at 127.0.0.1 and read the photos.
+        Browsers send Sec-Fetch-Site themselves, a page cannot change it."""
+        # the window itself may be opened by a link, there is nothing of the user's in it
+        if self.path.partition("?")[0] != "/" and self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+            return False
         hosts = (f"127.0.0.1:{PORT}", f"localhost:{PORT}")
         origin = self.headers.get("Origin")
         return self.headers.get("Host") in hosts and (origin is None or origin in [f"http://{h}" for h in hosts])
@@ -964,6 +1023,8 @@ class Handler(Base):
 
     def do_GET(self):
         com_init()
+        if not self._own_page():
+            return self.send_error(403)
         LAST_UI[0] = time.time()
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
@@ -975,7 +1036,8 @@ class Handler(Base):
                 if not fp.startswith(STATIC) or not os.path.isfile(fp):
                     return self.send_error(404)
                 with open(fp, "rb") as f:
-                    return self.send_bytes(f.read(), MIME.get(os.path.splitext(fp)[1], "application/octet-stream"), cache=False)
+                    return self.send_bytes(f.read(), MIME.get(os.path.splitext(fp)[1], "application/octet-stream"),
+                                           cache=False, csp=CSP if name == "index.html" else None)
             if p == "/api/update":
                 return self.send_json(U.public())
             if p == "/api/devices":
@@ -997,7 +1059,7 @@ class Handler(Base):
                                        "ffmpeg": bool(FFMPEG)})
             if p == "/api/phones":
                 return self.send_json({"phones": [
-                    {"id": f["id"], "pnp": netphone.PREFIX + f["id"], "name": f["name"], "paired": f["id"] in phones.data}
+                    {"id": f["id"], "pnp": netphone.PREFIX + f["id"], "name": f["name"], "paired": bool(paired(f["id"]))}
                     for f in sorted(finder.fresh(), key=lambda f: f["name"])]})
             if p == "/api/copied":
                 return self.send_json({"copied": [it["i"] for it in S.items if it.get("copied")]})
@@ -1064,8 +1126,8 @@ class Handler(Base):
                 if not f:
                     raise netphone.PhoneError("Телефон больше не отвечает")
                 code = "".join(ch for ch in str(body.get("code") or "") if ch.isdigit())
-                key = netphone.pair(f, code, socket.gethostname())
-                phones.data[f["id"]] = {"name": f["name"], "key": key, "host": f["host"]}
+                access = netphone.pair(f, code, socket.gethostname())
+                phones.data[f["id"]] = {"name": f["name"], **access, "host": f["host"]}
                 phones.save()
                 if T.st.get("state") == "running":
                     return self.send_json({"ok": True, "later": True})  # do not break the copying
@@ -1180,7 +1242,11 @@ class WifiHandler(Base):
 
     def _ok(self):
         parts = urllib.parse.urlparse(self.path).path.strip("/").split("/")
-        return len(parts) >= 2 and parts[0] == "w" and W.token and secrets.compare_digest(parts[1], W.token), parts
+        token = W.token
+        ok = len(parts) >= 2 and parts[0] == "w" and token and secrets.compare_digest(parts[1].encode(), token.encode())
+        if ok:
+            W.last_use = time.time()
+        return ok, parts
 
     def do_GET(self):
         ok, parts = self._ok()
@@ -1197,6 +1263,9 @@ class WifiHandler(Base):
         if parts[2] == "check":
             name = os.path.basename(q.get("name", [""])[0])
             size = int(q.get("size", ["0"])[0])
+            err = wifi_refuse(name, size, settings.data["dest"])
+            if err:
+                return self.send_json({"error": err}, 400)
             it = self._mk_item(name, size, q.get("lm", [""])[0])
             target = os.path.join(settings.data["dest"], media.dest_rel_path(it, settings.data.get("layout", "month")))
             exists = os.path.exists(target) and os.path.getsize(target) == size
@@ -1222,11 +1291,16 @@ class WifiHandler(Base):
     def do_POST(self):
         ok, parts = self._ok()
         if not ok or len(parts) < 3 or parts[2] != "upload" or not settings.data.get("dest"):
+            self.close_connection = True  # the body is not read
             return self.send_error(404)
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         name = os.path.basename(q.get("name", ["file"])[0]).strip() or "file"
         name = "".join(ch for ch in name if ch not in '<>:"/\\|?*')
         size = int(self.headers.get("Content-Length") or 0)
+        err = wifi_refuse(name, size, settings.data["dest"])
+        if err:
+            self.close_connection = True
+            return self.send_json({"ok": False, "error": err}, 400)
         it = self._mk_item(name, size, q.get("lm", [""])[0])
         dest = settings.data["dest"]
         target = os.path.join(dest, media.dest_rel_path(it, settings.data.get("layout", "month")))
@@ -1271,6 +1345,7 @@ class WifiHandler(Base):
             self.send_json({"ok": False, "error": str(e)}, 500)
         finally:
             W.active.pop(key, None)
+            W.last_use = time.time()
 
     log_message = Base.log_message
 

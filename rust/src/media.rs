@@ -74,6 +74,16 @@ pub fn date_from_name(name: &str) -> Option<NaiveDateTime> {
     None
 }
 
+/// Formats that the gallery does not show but a phone may send: they are taken over Wi-Fi too.
+const OTHER_MEDIA: &[&str] = &[
+    "jfif", "tif", "tiff", "jxl", "heics", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "3g2", "mpg", "mpeg", "mts", "m2ts", "ts", "wmv",
+];
+
+/// Only photos and videos are taken from the network: a program or a script must not get into the user's folder.
+pub fn receivable(name: &str) -> bool {
+    kind_of(name, false, false).is_some() || OTHER_MEDIA.contains(&ext(name).as_str())
+}
+
 fn ext(name: &str) -> String {
     name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default()
 }
@@ -186,6 +196,16 @@ pub fn dest_rel_path(name: &str, phone_path: &str, dt: &NaiveDateTime, layout: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn received_names() {
+        for n in ["a.jpg", "IMG.HEIC", "v.mp4", "raw.DNG", "x.tiff"] {
+            assert!(receivable(n), "{n}");
+        }
+        for n in ["a.exe", "a.jpg.exe", "a.jpg.", "a.jpg ", "a.svg", "a.html", "a.lnk", "a.bat", "jpg", ""] {
+            assert!(!receivable(n), "{n}");
+        }
+    }
 
     #[test]
     fn trash_names() {

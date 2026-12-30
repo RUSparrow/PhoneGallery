@@ -371,12 +371,17 @@ pub fn rand_u64() -> u64 {
     u64::from_le_bytes(b)
 }
 
+/// Random bytes for keys. An error must not turn into a guessable key.
+pub fn random<const N: usize>() -> Result<[u8; N], String> {
+    let mut b = [0u8; N];
+    getrandom::getrandom(&mut b).map_err(|e| e.to_string())?;
+    Ok(b)
+}
+
 /// 8-char URL-safe random token (48 bits).
-pub fn token() -> String {
+pub fn token() -> Result<String, String> {
     const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut b = [0u8; 8];
-    let _ = getrandom::getrandom(&mut b);
-    b.iter().map(|x| A[(x & 63) as usize] as char).collect()
+    Ok(random::<8>()?.iter().map(|x| A[(x & 63) as usize] as char).collect())
 }
 
 pub fn ct_eq(a: &str, b: &str) -> bool {

@@ -121,7 +121,7 @@ fn ledger() -> &'static JsonFile {
     L.get_or_init(|| JsonFile::load(paths().data.join("ledger.json")))
 }
 
-/// Phones paired over Wi-Fi: {phone id: {"name", "key", "host"}}
+/// Phones paired over Wi-Fi: {phone id: {"name", "key", "fp", "host"}}
 fn phones() -> &'static JsonFile {
     static P: OnceLock<JsonFile> = OnceLock::new();
     P.get_or_init(|| JsonFile::load(paths().data.join("phones.json")))
@@ -276,10 +276,18 @@ fn serial_from_pnp(pnp: &str) -> String {
     pnp.split('#').nth(2).unwrap_or(pnp).to_string()
 }
 
+/// What is needed to talk to a phone, None if it is not paired. A phone paired before 0.6 has no "fp":
+/// its key was sent in the open to whoever answered, so it is not used any more.
+fn paired(id: &str) -> Option<net::Access> {
+    let p = phones().data.lock().unwrap();
+    let s = |k: &str| p.get(id)?[k].as_str().filter(|v| !v.is_empty()).map(String::from);
+    Some(net::Access { key: s("key")?, fp: s("fp")? })
+}
+
 fn open_net_phone(id: &str) -> Result<net::Phone, String> {
     let known = |k: &str| phones().data.lock().unwrap().get(id).and_then(|p| p[k].as_str()).map(String::from);
-    let key = known("key").ok_or("Этот телефон ещё не подключён по Wi-Fi")?;
-    let dev = net::Phone::open(id, &key).inspect_err(|e| {
+    let access = paired(id).ok_or("Этот телефон ещё не подключён по Wi-Fi")?;
+    let dev = net::Phone::open(id, access).inspect_err(|e| {
         if e == net::UNPAIRED {
             phones().data.lock().unwrap().remove(id);
             phones().save();
@@ -296,8 +304,7 @@ fn open_net_phone(id: &str) -> Result<net::Phone, String> {
 
 /// Paired phones that are on the network now, in the form of wpd::list_devices().
 fn net_devices() -> Vec<(String, String)> {
-    let p = phones().data.lock().unwrap();
-    net::fresh().into_iter().filter(|f| p.contains_key(&f.id)).map(|f| (format!("{}{}", net::PREFIX, f.id), net_name(&f))).collect()
+    net::fresh().into_iter().filter(|f| paired(&f.id).is_some()).map(|f| (format!("{}{}", net::PREFIX, f.id), net_name(&f))).collect()
 }
 
 fn net_name(f: &net::Found) -> String {
@@ -1205,11 +1212,55 @@ struct Wifi {
     srv: Option<WifiSrv>,
     received: Vec<Value>,
     active: HashMap<u64, Value>,
+    /// When a phone last used the link.
+    last_use: Instant,
+}
+
+/// Room left on the disk after a received file.
+const WIFI_SPARE: u64 = 200 << 20;
+
+/// Receiving is turned off by itself after this time without use.
+fn wifi_idle() -> Duration {
+    Duration::from_secs(std::env::var("PHONEGALLERY_WIFI_IDLE").ok().and_then(|s| s.parse().ok()).unwrap_or(30 * 60))
+}
+
+fn wifi_timer(server: Arc<Server>) {
+    loop {
+        std::thread::sleep(wifi_idle().min(Duration::from_secs(10)));
+        {
+            let w = wifi().lock().unwrap();
+            if !w.srv.as_ref().is_some_and(|s| Arc::ptr_eq(&s.server, &server)) {
+                return; // turned off by hand
+            }
+            if !w.active.is_empty() || w.last_use.elapsed() < wifi_idle() {
+                continue;
+            }
+        }
+        log("Wi-Fi receiving is off: nobody used it");
+        wifi_stop();
+        return;
+    }
+}
+
+/// Free space for a folder that may not exist yet (it is created when the first file comes).
+fn free_near(dest: &str) -> u64 {
+    Path::new(dest).ancestors().find(|p| p.is_dir()).map_or(0, |p| sys::free_space(&p.to_string_lossy()))
+}
+
+/// Why a file cannot be received.
+fn wifi_refuse(name: &str, size: u64, dest: &str) -> Option<&'static str> {
+    if !media::receivable(name) {
+        Some("можно отправлять только фото и видео")
+    } else if free_near(dest) < size.saturating_add(WIFI_SPARE) {
+        Some("на диске компьютера не хватает места")
+    } else {
+        None
+    }
 }
 
 fn wifi() -> &'static Mutex<Wifi> {
     static W: OnceLock<Mutex<Wifi>> = OnceLock::new();
-    W.get_or_init(|| Mutex::new(Wifi { srv: None, received: vec![], active: HashMap::new() }))
+    W.get_or_init(|| Mutex::new(Wifi { srv: None, received: vec![], active: HashMap::new(), last_use: Instant::now() }))
 }
 
 fn wifi_start() -> Result<Value, String> {
@@ -1217,16 +1268,19 @@ fn wifi_start() -> Result<Value, String> {
     let token = {
         let mut w = wifi().lock().unwrap();
         if w.srv.is_none() {
+            let token = sys::token()?;
             let server = Arc::new(Server::http(("0.0.0.0", wport)).map_err(|e| e.to_string())?);
-            let token = sys::token();
             let s2 = server.clone();
             std::thread::spawn(move || {
                 for req in s2.incoming_requests() {
                     std::thread::spawn(move || wifi_handle(req));
                 }
             });
+            let s3 = server.clone();
+            std::thread::spawn(move || wifi_timer(s3));
             w.srv = Some(WifiSrv { server, token });
         }
+        w.last_use = Instant::now();
         w.srv.as_ref().unwrap().token.clone()
     };
     let url = format!("http://{}:{wport}/w/{token}", sys::lan_ip());
@@ -1299,6 +1353,7 @@ fn wifi_handle(mut req: Request) {
     if !ok {
         return respond(req, Response::from_string("Not found").with_status_code(404));
     }
+    wifi().lock().unwrap().last_use = Instant::now();
     let base = |n: &str| Path::new(n).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let dest = setting("dest");
     if req.method() == &tiny_http::Method::Get {
@@ -1314,6 +1369,9 @@ fn wifi_handle(mut req: Request) {
         if parts[2] == "check" {
             let name = base(q.get("name").map(String::as_str).unwrap_or(""));
             let size: u64 = q.get("size").and_then(|s| s.parse().ok()).unwrap_or(0);
+            if let Some(e) = wifi_refuse(&name, size, &dest) {
+                return respond(req, json_resp(&json!({"error": e}), 400));
+            }
             let it = wifi_item(&name, size, q.get("lm").map(String::as_str).unwrap_or(""));
             let target = Path::new(&dest).join(it.rel(&layout()));
             return respond(req, json_resp(&json!({"exists": file_size(&target) == Some(size)}), 200));
@@ -1329,6 +1387,9 @@ fn wifi_handle(mut req: Request) {
         name = "file".into();
     }
     let size = req.body_length().unwrap_or(0) as u64;
+    if let Some(e) = wifi_refuse(&name, size, &dest) {
+        return respond(req, json_resp(&json!({"ok": false, "error": e}), 400));
+    }
     let it = wifi_item(&name, size, q.get("lm").map(String::as_str).unwrap_or(""));
     let target = Path::new(&dest).join(it.rel(&layout()));
     if let Some(d) = target.parent() {
@@ -1368,6 +1429,7 @@ fn wifi_handle(mut req: Request) {
     })();
     let mut w = wifi().lock().unwrap();
     w.active.remove(&key);
+    w.last_use = Instant::now();
     match r {
         Ok(()) => {
             w.received.push(json!({"name": name, "size": size, "kind": it.kind, "path": target.to_string_lossy(), "t": now_f()}));
@@ -1393,8 +1455,11 @@ fn boxed<R: Read + Send + 'static>(r: Response<R>) -> Resp {
     r.boxed()
 }
 
+/// The page runs only its own scripts, whatever gets into it. The same in app.py.
+const CSP: &str = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
 fn respond<R: Read>(req: Request, r: Response<R>) {
-    let _ = req.respond(r);
+    let _ = req.respond(r.with_header(hdr("X-Content-Type-Options", "nosniff")));
 }
 
 fn json_resp(v: &Value, code: u16) -> Resp {
@@ -1524,27 +1589,32 @@ fn now_s() -> u64 {
     now_f() as u64
 }
 
-/// Requests that change something are only taken from this program's window. Otherwise any site opened in a browser
-/// on this PC could post to 127.0.0.1 and delete files.
-fn own_page(host: Option<&str>, origin: Option<&str>, port: u16) -> bool {
+/// Requests are only taken from this program's window. Otherwise any site opened in a browser on this PC could post
+/// to 127.0.0.1 and delete files, or point its own name at 127.0.0.1 and read the photos.
+/// `site` is Sec-Fetch-Site: browsers send it themselves, a page cannot change it.
+fn own_page(host: Option<&str>, origin: Option<&str>, site: Option<&str>, port: u16) -> bool {
     let hosts = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
     host.is_some_and(|h| hosts.iter().any(|x| x == h))
         && origin.map_or(true, |o| hosts.iter().any(|x| o.strip_prefix("http://") == Some(x)))
+        && site.map_or(true, |s| s == "same-origin" || s == "none")
 }
 
 fn handle(mut req: Request) {
     wpd::com_init();
     let (path, q) = split_url(req.url());
     let is_get = req.method() == &tiny_http::Method::Get;
-    let resp = if is_get {
+    let own = {
+        let h = |k: &'static str| req.headers().iter().find(|h| h.field.equiv(k)).map(|h| h.value.as_str());
+        // the window itself may be opened by a link, there is nothing of the user's in it
+        let site = h("Sec-Fetch-Site").filter(|_| path != "/");
+        own_page(h("Host"), h("Origin"), site, port())
+    };
+    let resp = if !own {
+        Ok(err_resp(403, "forbidden"))
+    } else if is_get {
         LAST_UI.store(now_s(), Ordering::Relaxed);
         let range = req.headers().iter().find(|h| h.field.equiv("Range")).map(|h| h.value.as_str().to_string());
         handle_get(&path, &q, range.as_deref())
-    } else if !{
-        let h = |k: &'static str| req.headers().iter().find(|h| h.field.equiv(k)).map(|h| h.value.as_str());
-        own_page(h("Host"), h("Origin"), port())
-    } {
-        Ok(err_resp(403, "forbidden"))
     } else {
         let mut body = String::new();
         let _ = req.as_reader().read_to_string(&mut body);
@@ -1561,7 +1631,9 @@ fn qi(q: &HashMap<String, String>, k: &str, d: i64) -> i64 {
 
 fn handle_get(path: &str, q: &HashMap<String, String>, range: Option<&str>) -> Result<Resp, String> {
     Ok(match path {
-        "/" | "/static/index.html" => bytes_resp(INDEX_HTML.into(), "text/html; charset=utf-8", false),
+        "/" | "/static/index.html" => {
+            boxed(bytes_resp(INDEX_HTML.into(), "text/html; charset=utf-8", false).with_header(hdr("Content-Security-Policy", CSP)))
+        }
         "/static/app.js" => bytes_resp(APP_JS.into(), "application/javascript; charset=utf-8", false),
         "/static/trash.js" => bytes_resp(TRASH_JS.into(), "application/javascript; charset=utf-8", false),
         "/static/update.js" => bytes_resp(UPDATE_JS.into(), "application/javascript; charset=utf-8", false),
@@ -1593,10 +1665,9 @@ fn handle_get(path: &str, q: &HashMap<String, String>, range: Option<&str>) -> R
             json_resp(&v, 200)
         }
         "/api/phones" => {
-            let p = phones().data.lock().unwrap();
             let v: Vec<Value> = net::fresh()
                 .iter()
-                .map(|f| json!({"id": f.id, "pnp": format!("{}{}", net::PREFIX, f.id), "name": f.name, "paired": p.contains_key(&f.id)}))
+                .map(|f| json!({"id": f.id, "pnp": format!("{}{}", net::PREFIX, f.id), "name": f.name, "paired": paired(&f.id).is_some()}))
                 .collect();
             json_resp(&json!({"phones": v}), 200)
         }
@@ -1672,8 +1743,8 @@ fn handle_post(path: &str, body: &Value) -> Result<Resp, String> {
                 id => net::get(&id).ok_or("Телефон больше не отвечает")?,
             };
             let code: String = s("code").chars().filter(char::is_ascii_digit).collect();
-            let key = net::pair(&f, &code, &sys::pc_name())?;
-            phones().data.lock().unwrap().insert(f.id.clone(), json!({"name": f.name, "key": key, "host": f.addr.ip().to_string()}));
+            let access = net::pair(&f, &code, &sys::pc_name())?;
+            phones().data.lock().unwrap().insert(f.id.clone(), json!({"name": f.name, "key": access.key, "fp": access.fp, "host": f.addr.ip().to_string()}));
             phones().save();
             if transfer().lock().unwrap()["state"] == "running" {
                 return Ok(json_resp(&json!({"ok": true, "later": true}), 200)); // do not break the copying
@@ -2034,13 +2105,16 @@ mod tests {
 
     #[test]
     fn requests_from_other_sites() {
-        let ok = |h, o| own_page(h, o, 8765);
+        let ok = |h, o| own_page(h, o, None, 8765);
         assert!(ok(Some("127.0.0.1:8765"), Some("http://127.0.0.1:8765")));
         assert!(ok(Some("localhost:8765"), None));
         assert!(!ok(Some("127.0.0.1:8765"), Some("https://evil.example")));
         assert!(!ok(Some("127.0.0.1:8765"), Some("null")));
         assert!(!ok(Some("evil.example:8765"), Some("http://evil.example:8765")));
         assert!(!ok(None, None));
+        let from = |s| own_page(Some("127.0.0.1:8765"), None, Some(s), 8765);
+        assert!(from("same-origin") && from("none"));
+        assert!(!from("cross-site") && !from("same-site"));
     }
 
     #[test]

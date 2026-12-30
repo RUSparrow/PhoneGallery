@@ -80,7 +80,10 @@ function send(q) {
       x.upload.onprogress = (ev) => { doneBytes += ev.loaded - last; last = ev.loaded; s.textContent = Math.floor(ev.loaded / f.size * 100) + "%"; upd(); };
       x.onload = () => {
         if (x.status === 200) { q.state = "ok"; q.li.className = "ok"; s.textContent = "✓"; doneBytes += f.size - last; }
-        else { q.state = "err"; q.li.className = "err"; s.textContent = "ошибка"; doneBytes -= last; }
+        else {
+          let msg = "ошибка"; try { msg = JSON.parse(x.responseText).error || msg; } catch (e) { /* not ours */ }
+          q.state = "err"; q.li.className = "err"; s.textContent = msg; doneBytes -= last;
+        }
         res();
       };
       x.onerror = () => { q.state = "err"; q.li.className = "err"; s.textContent = "ошибка сети"; doneBytes -= last; res(); };

@@ -15,6 +15,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.HashMap;
@@ -26,13 +27,17 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import javax.net.ssl.SSLServerSocket;
+
 /**
- * What the PC talks to: a small HTTP server plus an answer to "is there a phone here?" broadcasts.
+ * What the PC talks to: a small HTTPS server (TLS 1.3, see Identity) plus an answer to "is there a phone here?" broadcasts.
  * No Android classes here, so it also runs on a PC in tests (android/test/DesktopPhone.java).
  *
  * <pre>
  * GET  /hello                      who is it (no access needed)
- * POST /pair?code=123456&pc=name   the code from the phone's screen in exchange for a permanent key
+ * POST /pair?pc=name               a permanent key for a PC that knows the code from the phone's screen, see below
  * GET  /check                      200 if the key is good
  * GET  /list[?trashed=1]           one JSON object per line: {"dir"} while walking, {"id","s","m"} per file, {"end"}
  * GET  /thumb?id=                  JPEG, or 204
@@ -40,11 +45,26 @@ import java.util.concurrent.TimeUnit;
  * POST /change?id=&size=&mode=     trash | restore | forever; answers with the new id, null when deleted for good
  * </pre>
  * Everything but /hello and /pair needs "Authorization: Bearer <key>".
+ *
+ * Pairing. The PC does not know the phone's certificate yet, so the code must prove both sides to each other without
+ * being sent: anybody in the network can answer in the phone's place. It works like Bluetooth's "passkey entry".
+ * After the headers of the answer both sides exchange lines, for each of the 20 bits of the code, from the lowest:
+ * <pre>
+ * PC     proof(nonce1, "pc", bit)       proof = HMAC-SHA256(nonce, "who:bit number:bit:fingerprint of the certificate")
+ * phone  proof(nonce2, "phone", bit)
+ * PC     nonce1                         the phone checks the PC's proof
+ * phone  nonce2                         the PC checks the phone's proof
+ * </pre>
+ * and at the end the phone sends {"id","name","key"}. Instead of any line the phone may send {"error"}. Somebody who
+ * does not know the code has to guess every bit before seeing it, and learns only the bits up to the first wrong guess.
+ * So a code is good for one try: the phone shows a new one, and the PC does not use a failed one again.
  */
 final class Server {
     static final int PORT = 8767;
     static final String ASK = "PHONEGALLERY?";
     private static final int MAX_TRIES = 5;
+    static final int CODE_BITS = 20;
+    private static final long PAIR_MS = 20_000;
     private static final long BLOCK_MS = 30_000;
 
     /** What differs between a real phone and a test. */
@@ -54,6 +74,8 @@ final class Server {
         String name();
 
         String version();
+
+        Identity identity() throws GeneralSecurityException;
 
         MediaFiles files();
 
@@ -74,12 +96,14 @@ final class Server {
     /** Decoding pictures takes a lot of memory. */
     private final Semaphore thumbs = new Semaphore(3);
     private ServerSocket tcp;
+    private String fingerprint;
     private DatagramSocket udp;
     private volatile boolean stopped;
     private volatile long lastUse = System.currentTimeMillis();
     private String code;
     private int tries;
     private long blockedUntil;
+    private boolean pairing;
 
     Server(Host host) {
         this.host = host;
@@ -87,7 +111,15 @@ final class Server {
     }
 
     void start(int port) throws IOException {
-        tcp = new ServerSocket();
+        try {
+            Identity me = host.identity();
+            fingerprint = me.fingerprint();
+            SSLServerSocket s = (SSLServerSocket) me.context().getServerSocketFactory().createServerSocket();
+            s.setEnabledProtocols(new String[]{"TLSv1.3"});
+            tcp = s;
+        } catch (GeneralSecurityException e) {
+            throw new IOException(e);
+        }
         tcp.setReuseAddress(true);
         tcp.bind(new InetSocketAddress(port));
         try {
@@ -133,7 +165,6 @@ final class Server {
 
     private synchronized void newCode() {
         code = String.format(Locale.ROOT, "%06d", random.nextInt(1_000_000));
-        tries = 0;
     }
 
     private void accept() {
@@ -192,7 +223,7 @@ final class Server {
 
     private String hello() {
         return "{\"app\":\"PhoneGallery\",\"id\":" + json(host.id()) + ",\"name\":" + json(host.name())
-                + ",\"version\":" + json(host.version()) + ",\"port\":" + tcp.getLocalPort() + "}";
+                + ",\"version\":" + json(host.version()) + ",\"port\":" + tcp.getLocalPort() + ",\"tls\":true}";
     }
 
     // ------------------------------------------------------------ HTTP
@@ -215,7 +246,7 @@ final class Server {
             if (req.length < 2) {
                 error(out, 400, "плохой запрос");
             } else {
-                handle(req[0], req[1], headers, out);
+                handle(s, in, req[0], req[1], headers, out);
             }
             out.flush();
         } catch (IOException ignored) { // the PC went away
@@ -236,7 +267,7 @@ final class Server {
         return c < 0 && b.size() == 0 ? null : b.toString("UTF-8");
     }
 
-    private void handle(String method, String url, Map<String, String> headers, OutputStream out) throws IOException {
+    private void handle(Socket s, InputStream in, String method, String url, Map<String, String> headers, OutputStream out) throws IOException {
         int qm = url.indexOf('?');
         String path = qm < 0 ? url : url.substring(0, qm);
         Map<String, String> q = new HashMap<>();
@@ -255,7 +286,7 @@ final class Server {
             return;
         }
         if (post && path.equals("/pair")) {
-            pair(q, out);
+            pair(s, in, q.get("pc"), out);
             return;
         }
         String auth = headers.get("authorization");
@@ -284,31 +315,87 @@ final class Server {
         }
     }
 
-    private void pair(Map<String, String> q, OutputStream out) throws IOException {
-        String key = null;
+    private void pair(Socket s, InputStream in, String pc, OutputStream out) throws IOException {
+        String secret;
         synchronized (this) {
             if (System.currentTimeMillis() < blockedUntil) {
                 error(out, 429, "Слишком много неверных кодов. Подождите полминуты и введите новый код с телефона.");
                 return;
             }
-            if (same(code, q.get("code"))) {
-                byte[] b = new byte[32];
-                random.nextBytes(b);
-                StringBuilder sb = new StringBuilder();
-                for (byte x : b) sb.append(String.format(Locale.ROOT, "%02x", x));
-                key = sb.toString();
-                String pc = q.get("pc");
-                pc = pc == null || pc.trim().isEmpty() ? "Компьютер" : pc.trim();
-                host.addPc(pc.length() > 60 ? pc.substring(0, 60) : pc, key);
-                newCode(); // one code, one PC
-            } else if (++tries >= MAX_TRIES) {
-                blockedUntil = System.currentTimeMillis() + BLOCK_MS;
-                newCode();
+            if (pairing) { // several tries at once would tell more about one code than one try may
+                error(out, 429, "К телефону уже подключается другой компьютер. Попробуйте ещё раз.");
+                return;
             }
+            pairing = true;
+            secret = code;
         }
-        host.changed();
-        if (key == null) error(out, 403, "Неверный код. Посмотрите его на экране телефона.");
-        else json(out, 200, "{\"id\":" + json(host.id()) + ",\"name\":" + json(host.name()) + ",\"key\":" + json(key) + "}");
+        String key = null;
+        boolean used = false;
+        try {
+            head(out, 200, "application/x-ndjson; charset=utf-8", -1, null);
+            out.flush();
+            long end = System.currentTimeMillis() + PAIR_MS;
+            boolean ok = true;
+            int bits = Integer.parseInt(secret);
+            for (int i = 0; ok && i < CODE_BITS; i++) {
+                int bit = bits >> i & 1;
+                String theirs = pairLine(s, in, end);
+                String nonce = nonce();
+                sendLine(out, proof(nonce, "phone", i, bit, fingerprint));
+                String opened = pairLine(s, in, end);
+                used = true;
+                ok = same(proof(opened, "pc", i, bit, fingerprint), theirs);
+                if (ok) sendLine(out, nonce);
+            }
+            if (ok) key = nonce();
+        } finally {
+            synchronized (this) {
+                pairing = false;
+                if (used) newCode(); // one code, one try
+                if (key != null) {
+                    tries = 0;
+                    pc = pc == null || pc.trim().isEmpty() ? "Компьютер" : pc.trim().replaceAll("\\p{Cntrl}", " ");
+                    host.addPc(pc.length() > 60 ? pc.substring(0, 60) : pc, key);
+                } else if (used && ++tries >= MAX_TRIES) {
+                    tries = 0;
+                    blockedUntil = System.currentTimeMillis() + BLOCK_MS;
+                }
+            }
+            if (used) host.changed();
+        }
+        sendLine(out, key == null ? "{\"error\":" + json("Неверный код. На телефоне уже новый, введите его.") + "}"
+                : "{\"id\":" + json(host.id()) + ",\"name\":" + json(host.name()) + ",\"key\":" + json(key) + "}");
+    }
+
+    private static String pairLine(Socket s, InputStream in, long end) throws IOException {
+        long left = end - System.currentTimeMillis();
+        if (left <= 0) throw new IOException("pairing takes too long");
+        s.setSoTimeout((int) left);
+        String l = readLine(in);
+        if (l == null) throw new IOException("the PC went away");
+        return l;
+    }
+
+    private static void sendLine(OutputStream out, String l) throws IOException {
+        out.write((l + "\n").getBytes(StandardCharsets.UTF_8));
+        out.flush();
+    }
+
+    private String nonce() {
+        byte[] b = new byte[32];
+        random.nextBytes(b);
+        return Identity.hex(b);
+    }
+
+    static String proof(String nonce, String who, int i, int bit, String fingerprint) throws IOException {
+        if (nonce.length() != 64) throw new IOException("bad nonce");
+        try {
+            Mac m = Mac.getInstance("HmacSHA256");
+            m.init(new SecretKeySpec(nonce.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            return Identity.hex(m.doFinal((who + ":" + i + ":" + bit + ":" + fingerprint).getBytes(StandardCharsets.UTF_8)));
+        } catch (GeneralSecurityException e) {
+            throw new IOException(e);
+        }
     }
 
     static boolean same(String a, String b) {

@@ -81,6 +81,16 @@ def kind_of(name, is_image_ct=False, is_video_ct=False):
     return None
 
 
+# Formats that the gallery does not show but a phone may send: they are taken over Wi-Fi too.
+OTHER_MEDIA = {".jfif", ".tif", ".tiff", ".jxl", ".heics", ".cr2", ".cr3", ".nef", ".arw", ".raf", ".orf", ".rw2", ".3g2",
+               ".mpg", ".mpeg", ".mts", ".m2ts", ".ts", ".wmv"}
+
+
+def receivable(name):
+    """Only photos and videos are taken from the network: a program or a script must not get into the user's folder."""
+    return kind_of(name) is not None or os.path.splitext(name)[1].lower() in OTHER_MEDIA
+
+
 def source_of(path, name):
     """Human label for where the file came from on the phone."""
     p = (path + "/" + name).lower()

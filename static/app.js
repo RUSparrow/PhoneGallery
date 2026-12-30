@@ -548,7 +548,7 @@ async function pollTransfer() {
   $("#xStats").textContent = `${t.done_files} из ${t.total_files} файлов · ${fmtSize(t.done_bytes + (run ? t.cur_done : 0))} из ${fmtSize(t.total_bytes)}` +
     (run ? ` · ${fmtSize(t.speed)}/с · осталось ${fmtTime(left / t.speed)}` : ` · скопировано ${t.copied}, пропущено ${t.skipped} (уже были) · ${fmtTime(el)}`);
   $("#xCur").textContent = run ? `${t.current} (${fmtSize(t.cur_done)} / ${fmtSize(t.cur_total)})` : t.dest;
-  $("#xErr").innerHTML = t.errors.length ? `<b>Ошибки (${t.errors.length}):</b><br>` + t.errors.map(e => `${e.name}: ${e.error}`).join("<br>") : "";
+  $("#xErr").innerHTML = t.errors.length ? `<b>Ошибки (${t.errors.length}):</b><br>` + t.errors.map(e => `${esc(e.name)}: ${esc(e.error)}`).join("<br>") : "";
   $("#xCancel").classList.toggle("hidden", !run);
   $("#xOpen").classList.toggle("hidden", run);
   if (run) xTimer = setTimeout(pollTransfer, 600);
@@ -596,6 +596,7 @@ $("#wifiBtn").onclick = async () => {
     const [s, p] = await Promise.all([api("/api/wifi").catch(() => null), api("/api/phones").catch(() => null)]);
     if (!$("#wifiRecv")) return;
     if (p) showPhones(p.phones);
+    if (s && !s.on) { closeModal(); return toast("Приём по Wi-Fi выключился сам: им давно не пользовались", false, 6000); }
     if (s) {
       const act = s.active.map(a => `⏳ ${esc(a.name)} — ${Math.floor(a.done / Math.max(1, a.size) * 100)}% из ${fmtSize(a.size)}`);
       const rec = s.received.slice().reverse().map(r => `✓ ${r.kind === "video" ? "🎬 " : ""}${esc(r.name)} · ${fmtSize(r.size)}`);
