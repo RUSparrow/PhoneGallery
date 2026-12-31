@@ -34,17 +34,19 @@ $("#trashBtn").onclick = () => {
 };
 $("#trashBack").onclick = () => showTrash(false);
 $("#trashEmpty").onclick = () => deleteModal(st.items.filter(it => it.trashed && !it.deleted).map(it => it.i), true);
-$("#restoreBtn").onclick = () => runDelete([...st.sel], "restore");
+$("#restoreBtn").onclick = () => runDelete(withLive([...st.sel]), "restore");
 $("#delBtn").onclick = () => deleteModal([...st.sel]);
 
 // ------------------------------------------------------------------ delete dialog
 async function deleteModal(ids, emptying = false) {
   ids = ids.filter(i => st.items[i] && inView(st.items[i]));
   if (!ids.length) return;
+  const one = ids.length === 1 && st.items[ids[0]];
+  ids = withLive(ids);
   const gen = st.gen, inTrash = st.trash;
   const missing = st.local ? 0 : (await api("/api/delete/check", { ids }).catch(() => ({}))).not_on_pc;
   if (gen !== st.gen) return;                          // the list was replaced meanwhile
-  const what = ids.length === 1 ? `«${esc(st.items[ids[0]].name)}»` : nFiles(ids.length);
+  const what = one ? `«${esc(one.name)}»${ids.length > 1 ? " вместе с живым видео" : ""}` : nFiles(ids.length);
   const where = st.local ? "из папки на ПК" : "с телефона";
   const warn = st.local ? "" : missing === undefined
     ? `<p class="warn">⚠ Не удалось проверить, есть ли копии на ПК.</p>`

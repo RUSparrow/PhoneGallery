@@ -45,6 +45,28 @@ const mkey = (it) => it.date.slice(0, 7);
 const inGallery = (it) => !it.trashed && !it.deleted;
 const inView = (it) => !it.deleted && !!it.trashed === st.trash;
 
+// ------------------------------------------------------------------ live photos
+// An iPhone keeps a live photo as two files, IMG_1.HEIC and IMG_1.MOV side by side. The gallery shows them as one photo
+// (live: number of its video), and whatever is done to the photo is done to both files (withLive).
+const LIVE_MAX = 30e6;            // the video lasts 3 seconds; a longer one only happens to have the same name
+function pairLive() {
+  const stem = (it) => it.path + "/" + it.name.replace(/\.[^.]*$/, "").toLowerCase(), movs = new Map();
+  for (const it of st.items) {
+    delete it.live; delete it.liveOf;
+    if (inView(it) && /\.mov$/i.test(it.name) && it.size < LIVE_MAX) movs.set(stem(it), it);
+  }
+  if (movs.size) for (const it of st.items) {
+    if (!inView(it) || !/\.(hei[cf]|jpe?g)$/i.test(it.name)) continue;
+    const v = movs.get(stem(it));
+    if (!v || v.liveOf !== undefined || Math.abs(new Date(v.date) - new Date(it.date)) > 864e5) continue;
+    it.live = v.i; v.liveOf = it.i;
+    st.sel.delete(v.i);           // a file that is not shown must not stay selected
+  }
+}
+const withLive = (ids) => [...new Set(ids.flatMap(i => st.items[i] && st.items[i].live !== undefined ? [i, st.items[i].live] : [i]))];
+const fullSize = (it) => it.size + (it.live !== undefined ? st.items[it.live].size : 0);
+const isCopied = (it) => it.copied && (it.live === undefined || st.items[it.live].copied);
+
 // ------------------------------------------------------------------ devices & polling
 async function pollDevices() {
   try {
@@ -117,14 +139,15 @@ async function loadState() {
 
 // ------------------------------------------------------------------ filtering + rendering
 function computeOrder() {
+  pairLive();
   const srcs = new Map();
-  for (const it of st.items) if (inView(it)) srcs.set(it.source, (srcs.get(it.source) || 0) + 1);
+  for (const it of st.items) if (inView(it) && it.liveOf === undefined) srcs.set(it.source, (srcs.get(it.source) || 0) + 1);
   const ss = $("#srcSel"), cur = ss.value;
   const html = '<option value="">Все источники</option>' +
     [...srcs.entries()].sort((a, b) => b[1] - a[1]).map(([k, v]) => `<option value="${k}">${k} (${v})</option>`).join("");
   if (ss.dataset.h !== html) { ss.innerHTML = html; ss.dataset.h = html; ss.value = cur; }
-  st.order = st.items.filter(it => inView(it) &&
-    (st.kind === "all" || it.kind === st.kind) && (!st.onlyNew || st.local || st.trash || !it.copied) && (!st.src || it.source === st.src)
+  st.order = st.items.filter(it => inView(it) && it.liveOf === undefined &&
+    (st.kind === "all" || it.kind === st.kind) && (!st.onlyNew || st.local || st.trash || !isCopied(it)) && (!st.src || it.source === st.src)
   ).sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.i - a.i)).map(it => it.i);
 }
 
@@ -149,9 +172,10 @@ function tileFor(it) {
     thumbObs.observe(t);
   }
   t.classList.toggle("sel", st.sel.has(it.i));
+  t.classList.toggle("live", it.live !== undefined);
   let done = t.querySelector(".done");
-  if (it.copied && !done) { done = document.createElement("div"); done.className = "done"; done.textContent = "✓ на ПК"; t.appendChild(done); }
-  if (!it.copied && done) done.remove();
+  if (isCopied(it) && !done) { done = document.createElement("div"); done.className = "done"; done.textContent = "✓ на ПК"; t.appendChild(done); }
+  if (!isCopied(it) && done) done.remove();
   return t;
 }
 
@@ -221,7 +245,7 @@ function updateGroupHeads() {
     const it = st.items[i];
     for (const k of ["m:" + mkey(it), "d:" + dkey(it)]) {
       counts.set(k, (counts.get(k) || 0) + 1);
-      sizes.set(k, (sizes.get(k) || 0) + it.size);
+      sizes.set(k, (sizes.get(k) || 0) + fullSize(it));
       if (st.sel.has(i)) sels.set(k, (sels.get(k) || 0) + 1);
     }
   }
@@ -269,7 +293,7 @@ function retryVideoThumbs() {
 // ------------------------------------------------------------------ selection
 function updateSel() {
   let n = 0, size = 0, newN = 0;
-  for (const i of st.sel) { const it = st.items[i]; if (!it) continue; n++; size += it.size; if (!it.copied) newN++; }
+  for (const i of st.sel) { const it = st.items[i]; if (!it) continue; n++; size += fullSize(it); if (!isCopied(it)) newN++; }
   $("#selInfo").textContent = n ? `Выбрано: ${n} · ${fmtSize(size)}` + (!st.local && n !== newN ? ` (новых ${newN})` : "") : "Ничего не выбрано";
   $("#goBtn").disabled = !n;
   $("#goBtn").textContent = n ? `Перенести ${n}` : "Перенести";
@@ -413,7 +437,7 @@ function mqCancel() {
 }
 
 $("#selClear").onclick = () => setSel([...st.sel], false);
-$("#selNew").onclick = () => setSel(st.order.filter(i => !st.items[i].copied), true);
+$("#selNew").onclick = () => setSel(st.order.filter(i => !isCopied(st.items[i])), true);
 
 // ------------------------------------------------------------------ filters
 $("#kindSeg").onclick = (e) => {
@@ -530,7 +554,7 @@ $("#destBtn").onclick = () => destModal(false);
 // ------------------------------------------------------------------ transfer
 $("#goBtn").onclick = () => (st.settings.dest ? startTransfer() : destModal(true));
 async function startTransfer() {
-  const ids = [...st.sel].sort((a, b) => (st.items[a].date < st.items[b].date ? -1 : 1));
+  const ids = withLive([...st.sel]).sort((a, b) => (st.items[a].date < st.items[b].date ? -1 : 1));
   try { await api("/api/transfer", { ids }); } catch (e) { return toast(e.message, true, 6000); }
   $("#xfer").classList.remove("hidden"); pollTransfer();
 }

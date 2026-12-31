@@ -39,6 +39,7 @@ function applyView() {
   e.width = vw.nw * fit + "px"; e.height = vw.nh * fit + "px";
   e.left = a.cx + "px"; e.top = a.cy + "px";
   e.transform = `translate(calc(-50% + ${vw.x}px), calc(-50% + ${vw.y}px)) scale(${vw.s / fit})`;
+  if (lv.v) lv.v.style.cssText = e.cssText;   // the live video lies exactly over its photo
   const z = isZoomed();
   $("#lb").classList.toggle("zoomed", z);
   if (isVideo()) vw.el.controls = !z;   // zoomed controls would be out of the window
@@ -75,6 +76,7 @@ function setView(el, nw, nh, full, keep) {
   if (zoomed) { vw.s = shown / nw; applyView(); } else zoomFit();
 }
 function clearView() {
+  liveClear();
   clearTimeout(lbPoll); clearTimeout(vw.timer);
   if (isVideo()) { vw.el.pause(); vw.el.removeAttribute("src"); vw.el.load(); }
   if (vw.el) vw.el.remove();
@@ -89,8 +91,8 @@ function openLb(i) {
 }
 function closeLb() {
   const t = tiles.get(lbI);
-  $("#lb").classList.add("hidden"); clearView(); lbI = null; lbCache.clear();
-  strip.clear(); $("#lbStrip").replaceChildren();
+  $("#lb").classList.add("hidden"); clearView(); lbI = null; for (const u of lbCache.keys()) dropPhoto(u);
+  strip.clear(); $("#lbStrip").replaceChildren(); heicStop();
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   if (t && t.isConnected) t.scrollIntoView({ block: "nearest" });   // the gallery stays at the last viewed photo
 }
@@ -101,14 +103,15 @@ function lbGo(delta) {
 function showLb() {
   clearView(); lbInfo(); lbStrip();
   const it = st.items[lbI];
-  if (it.kind === "video") showVideo(it); else showPhoto(it);
+  if (it.kind === "video") return showVideo(it);
+  showPhoto(it);
 }
 
 function showPhoto(it) {
   const want = lbI, url = viewUrl(it);
   const ready = lbCache.get(url);
   if (ready && ready.complete && ready.naturalWidth) {
-    setView(ready, ready.naturalWidth, ready.naturalHeight, true); preload(); return;
+    setView(ready, ready.naturalWidth, ready.naturalHeight, true); liveOpen(it); preload(); return;
   }
   // The thumbnail is there at once; the photo replaces it when it has arrived.
   const th = new Image(); th.draggable = false;
@@ -117,26 +120,109 @@ function showPhoto(it) {
   const slow = setTimeout(() => { if (lbI === want && !vw.full) lbNote("Загрузка…"); }, 400);
   // A short pause: while an arrow key is held, photos flying past are not read from the phone.
   vw.timer = setTimeout(() => {
-    const img = loadPhoto(url);
-    const ok = () => { clearTimeout(slow); if (lbI === want) { lbNote(""); setView(img, img.naturalWidth, img.naturalHeight, true, true); preload(); } };
+    const img = loadPhoto(it);
+    const ok = () => { clearTimeout(slow); if (lbI === want) { lbNote(""); setView(img, img.naturalWidth, img.naturalHeight, true, true); liveOpen(it); preload(); } };
     const bad = () => {
-      clearTimeout(slow); lbCache.delete(url); if (lbI !== want) return;
-      lbNote(`Этот формат браузер не показывает (${esc(it.name.split(".").pop())}).<br>${st.local ? "Нажмите «Показать в папке», чтобы открыть его в другой программе." : "Файл всё равно перенесётся."}`);
+      clearTimeout(slow); if (lbI !== want) return;
+      lbNote(`Не удалось показать это фото (${esc(it.name.split(".").pop())}).<br>${st.local ? "Нажмите «Показать в папке», чтобы открыть его в другой программе." : "Файл всё равно перенесётся."}`);
     };
     if (img.complete && img.naturalWidth) ok(); else { img.onload = ok; img.onerror = bad; }
   }, 70);
 }
-function loadPhoto(url) {
+function loadPhoto(it) {
+  const url = viewUrl(it);
   let img = lbCache.get(url);
-  if (!img) { img = new Image(); img.draggable = false; img.src = url; lbCache.set(url, img); }
+  if (!img) {
+    img = new Image(); img.draggable = false; lbCache.set(url, img);
+    img.addEventListener("error", () => { if (lbCache.get(url) === img) dropPhoto(url); });   // tried again when opened again
+    if (/\.hei[cf]$/i.test(it.name)) heicLoad(url, img); else img.src = url;
+  }
   return img;
+}
+function dropPhoto(url) {
+  const img = lbCache.get(url); lbCache.delete(url);
+  if (img && img.src.startsWith("blob:")) URL.revokeObjectURL(img.src);
+}
+
+// HEIC goes through a worker (heic.js) that turns it into JPEG, one photo at a time.
+const heic = { worker: null, job: null, queue: [] };
+function heicLoad(url, img) { heic.queue.push({ url, img }); heicNext(); }
+function heicNext() {
+  if (heic.job) return;
+  heic.queue = heic.queue.filter(j => lbCache.get(j.url) === j.img);   // turned over already
+  const cur = lbI == null ? "" : viewUrl(st.items[lbI]), k = heic.queue.findIndex(j => j.url === cur);
+  const job = heic.queue.splice(Math.max(k, 0), 1)[0];
+  if (!job) return;
+  heic.job = job;
+  const done = (blob) => {
+    heic.job = null;
+    if (lbCache.get(job.url) === job.img) {
+      if (blob) job.img.src = URL.createObjectURL(blob); else job.img.dispatchEvent(new Event("error"));
+    }
+    heicNext();
+  };
+  if (!heic.worker) heic.worker = new Worker("/static/heic.js");
+  heic.worker.onmessage = (e) => { if (e.data.error) console.warn("HEIC", e.data.error); done(e.data.blob); };
+  heic.worker.onerror = () => { heic.worker.terminate(); heic.worker = null; done(null); };
+  heic.worker.postMessage({ url: new URL(job.url, location.href).href });
+}
+// The decoder keeps hundreds of megabytes once it has worked, so it goes away with the viewer.
+function heicStop() {
+  if (heic.worker) heic.worker.terminate();
+  Object.assign(heic, { worker: null, job: null, queue: [] });
 }
 // Load the next photo in the direction of turning over; drop the ones further away.
 function preload() {
   const k = st.order.indexOf(lbI), near = [-1, 0, 1].map(d => st.items[st.order[k + d]]).filter(Boolean).map(viewUrl);
-  for (const u of lbCache.keys()) if (!near.includes(u)) lbCache.delete(u);
+  for (const u of lbCache.keys()) if (!near.includes(u)) dropPhoto(u);
   const next = st.items[st.order[k + vw.dir]];
-  if (next && next.kind === "image") loadPhoto(viewUrl(next));
+  if (next && next.kind === "image") loadPhoto(next);
+}
+
+// ------------------------------------------------------------------ live photos, as on an iPhone:
+// the video plays once without sound when the photo opens, and with sound while the photo is held or the mouse is on LIVE.
+const lv = { v: null, i: null, timer: null, ready: false, bad: false, want: false };
+function liveOpen(it) {              // after the photo itself: a phone gives one file at a time
+  if (it.live === undefined) return;
+  lv.i = it.live; $("#lbLive").classList.remove("hidden");
+  const prep = async () => {
+    const p = await api("/api/video_prep?i=" + it.live).catch(() => ({ state: "error" }));
+    if (lv.i !== it.live) return;
+    if ((p.state || "").startsWith("error")) return liveBad();
+    if (p.state !== "ready") { lv.timer = setTimeout(prep, 200); return; }
+    const v = lv.v = document.createElement("video");
+    v.className = "live"; v.muted = true; v.preload = "auto"; v.disablePictureInPicture = true;
+    v.onloadeddata = () => { if (lv.v === v) { if (!v.videoWidth) return liveBad(); lv.ready = true; livePlay(lv.want); } };
+    v.onended = () => { if (lv.v === v) liveStop(); };
+    v.onerror = () => { if (lv.v === v) liveBad(); };
+    v.src = viewUrl(st.items[it.live]);
+    $("#lbStage").insertBefore(v, $("#lbNote")); applyView();
+  };
+  lv.timer = setTimeout(prep, 350);   // photos flying past do not read their videos from the phone
+}
+function livePlay(sound) {
+  if (lv.i == null) return;
+  if (lv.bad) return liveNote();
+  lv.want = sound;
+  if (!lv.ready) return;              // starts by itself when it has arrived
+  lv.v.muted = !sound; lv.v.currentTime = 0;
+  lv.v.play().then(() => { if (lv.v && !lv.v.paused) { lv.v.classList.add("on"); $("#lbLive").classList.add("on"); } }, () => {});
+}
+function liveStop() {
+  lv.want = false; $("#lbLive").classList.remove("on");
+  if (lv.v) { lv.v.pause(); lv.v.classList.remove("on"); }
+  if (lv.bad) lbNote("");
+}
+function liveBad() {
+  const want = lv.want; lv.bad = true; $("#lbLive").classList.add("bad");
+  if (want) liveNote();
+}
+function liveNote() { lbNote("Не удалось проиграть видео этого живого фото."); }
+function liveClear() {
+  clearTimeout(lv.timer);
+  if (lv.v) { lv.v.onerror = null; lv.v.pause(); lv.v.removeAttribute("src"); lv.v.load(); lv.v.remove(); }
+  Object.assign(lv, { v: null, i: null, ready: false, bad: false, want: false });
+  $("#lbLive").className = "hidden";
 }
 
 function showVideo(it) {
@@ -170,8 +256,8 @@ function lbInfo() {
   const it = st.items[lbI], d = new Date(it.date);
   $("#lbInfo").innerHTML = `<span>${st.order.indexOf(lbI) + 1} из ${st.order.length}</span><b>${esc(it.name)}</b>
     <span>${d.getDate()} ${MONTHS_G[d.getMonth()]} ${d.getFullYear()}, ${it.date.slice(11, 16)}${it.dsrc === "mtime" ? " (дата файла)" : ""}</span>
-    <span>${fmtSize(it.size)}</span><span class="ell" title="${esc(it.path)}">${esc(it.path)}</span>
-    <span style="margin-left:auto"></span>${it.copied ? (st.local ? "" : '<span style="color:var(--ok)">✓ уже на ПК</span>') + '<button class="ghost" id="lbShow">Показать в папке</button>' : ""}
+    <span>${fmtSize(fullSize(it))}</span><span class="ell" title="${esc(it.path)}">${esc(it.path)}</span>
+    <span style="margin-left:auto"></span>${it.copied ? (st.local || !isCopied(it) ? "" : '<span style="color:var(--ok)">✓ уже на ПК</span>') + '<button class="ghost" id="lbShow">Показать в папке</button>' : ""}
     <button class="ghost" id="lbSel">${st.sel.has(lbI) ? "✓ Выбрано" : "Выбрать"}</button>
     <button class="ghost danger" id="lbDel" title="Удалить (Delete)">🗑 Удалить</button>`;
   $("#lbDel").onclick = () => deleteModal([lbI]);
@@ -224,6 +310,7 @@ function lbKey(e) {
   else if (k === "-") zoomTo(vw.s / 1.25);
   else if (k === "0") zoomFit();
   else if (k === "1") zoomTo(oneToOne());
+  else if (e.code === "KeyL") { if (!e.repeat) livePlay(true); }
   else if (e.code === "KeyF") lbFullscreen();   // the same key in the Russian layout
   else if (k === " ") { if (isVideo()) playPause(); else lbToggleSel(); }
   else return;
@@ -246,7 +333,10 @@ function initViewer() {
     zoomTo(vw.s * Math.exp(-dy * (e.ctrlKey ? 0.01 : 0.002)), e.clientX, e.clientY);
   }, { passive: false });
 
-  let drag = null;
+  $("#lbLive").onmouseenter = $("#lbLive").onclick = () => livePlay(true);
+  $("#lbLive").onmouseleave = liveStop;
+
+  let drag = null, hold = null;
   const overEl = (e) => {
     if (!vw.el) return false;
     const r = vw.el.getBoundingClientRect();
@@ -257,16 +347,20 @@ function initViewer() {
     e.preventDefault();
     drag = { px: e.clientX, py: e.clientY, x: vw.x, y: vw.y, moved: false, over: overEl(e) };
     stage.setPointerCapture(e.pointerId);
+    clearTimeout(hold);
+    if (drag.over && lv.i != null) hold = setTimeout(() => { if (drag && !drag.moved) { drag.held = true; livePlay(true); } }, 250);
   });
   stage.addEventListener("pointermove", (e) => {
     if (!drag) return;
     const dx = e.clientX - drag.px, dy = e.clientY - drag.py;
     if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+    if (!drag.moved && drag.held) liveStop();
     drag.moved = true; stage.classList.add("drag");
     vw.x = drag.x + dx; vw.y = drag.y + dy; applyView();
   });
   const drop = (e) => {
-    const d = drag; drag = null; stage.classList.remove("drag");
+    const d = drag; drag = null; stage.classList.remove("drag"); clearTimeout(hold);
+    if (d && d.held) { if (!d.moved) liveStop(); return; }
     if (!d || d.moved || e.type !== "pointerup") return;
     if (!d.over) closeLb();                // a click beside the photo
     else if (isVideo()) playPause();
