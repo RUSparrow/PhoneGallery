@@ -654,8 +654,7 @@ fn safe_name(n: &str) -> String {
 }
 
 fn thumb_cache_path(it: &Item) -> PathBuf {
-    let turned = if media::is_heic(&it.name) { "_t" } else { "" }; // up to 0.6.0 these were kept lying on their side
-    paths().thumbs.join(format!("{}_{}{turned}.jpg", safe_name(&it.name), it.size))
+    paths().thumbs.join(format!("{}_{}.jpg", safe_name(&it.name), it.size))
 }
 
 fn vcache_path(it: &Item) -> PathBuf {
@@ -719,16 +718,7 @@ fn get_thumb(it: &Item) -> Option<Vec<u8>> {
     }
     if it.kind == "image" || net::is_net(&serial()) {
         // the app on the phone makes video thumbnails too
-        let dev = device()?;
-        if let Some(mut data) = dev.read_all(&it.oid, true).ok().filter(|d| !d.is_empty()) {
-            if media::is_heic(&it.name) && matches!(&*dev, Device::Usb(_)) {
-                // only the beginning of the photo, the turn is written there
-                let turn = dev.open_stream(&it.oid, false).and_then(|mut s| s.next_chunk().map(media::heic_turn));
-                match turn {
-                    Ok(t) => data = media::turn_thumb(data, t),
-                    Err(_) => return None,
-                }
-            }
+        if let Some(data) = device()?.read_all(&it.oid, true).ok().filter(|d| !d.is_empty()) {
             let _ = fs::write(&cp, &data);
             return Some(data);
         }
