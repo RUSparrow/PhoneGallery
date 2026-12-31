@@ -24,6 +24,9 @@ const INDEX_HTML: &str = include_str!("../../static/index.html");
 const APP_JS: &str = include_str!("../../static/app.js");
 const TRASH_JS: &str = include_str!("../../static/trash.js");
 const UPDATE_JS: &str = include_str!("../../static/update.js");
+const HEIC_JS: &str = include_str!("../../static/heic.js");
+const LIBHEIF_JS: &str = include_str!("../../static/libheif/libheif.js");
+const LIBHEIF_WASM: &[u8] = include_bytes!("../../static/libheif/libheif.wasm");
 const VIEWER_JS: &str = include_str!("../../static/viewer.js");
 const STYLE_CSS: &str = include_str!("../../static/style.css");
 const PHONE_APK: &[u8] = include_bytes!("../../static/PhoneGallery.apk");
@@ -1639,6 +1642,9 @@ fn handle_get(path: &str, q: &HashMap<String, String>, range: Option<&str>) -> R
         "/static/update.js" => bytes_resp(UPDATE_JS.into(), "application/javascript; charset=utf-8", false),
         "/api/update" => json_resp(&update::public(), 200),
         "/static/viewer.js" => bytes_resp(VIEWER_JS.into(), "application/javascript; charset=utf-8", false),
+        "/static/heic.js" => bytes_resp(HEIC_JS.into(), "application/javascript; charset=utf-8", false),
+        "/static/libheif/libheif.js" => bytes_resp(LIBHEIF_JS.into(), "application/javascript; charset=utf-8", false),
+        "/static/libheif/libheif.wasm" => bytes_resp(LIBHEIF_WASM.into(), "application/wasm", false),
         "/static/style.css" => bytes_resp(STYLE_CSS.into(), "text/css; charset=utf-8", false),
         "/static/wifi.html" => bytes_resp(WIFI_HTML.into(), "text/html; charset=utf-8", false),
         "/api/devices" => {

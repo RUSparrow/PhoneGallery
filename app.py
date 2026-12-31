@@ -40,7 +40,7 @@ for _d in (DATA_DIR, THUMB_DIR, VCACHE_DIR):
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 LEDGER_FILE = os.path.join(DATA_DIR, "ledger.json")
 
-VERSION = "0.6.0"  # the same as in rust/Cargo.toml
+VERSION = "0.7.0"  # the same as in rust/Cargo.toml
 PORT = int(os.environ.get("PHONEGALLERY_PORT", "8765"))
 WIFI_PORT = PORT + 1
 
@@ -977,7 +977,8 @@ class Base(BaseHTTPRequestHandler):
 
 
 MIME = {".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8",
-        ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon"}
+        ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon",
+        ".wasm": "application/wasm"}
 
 
 def bad_ids_error(requested, valid):
