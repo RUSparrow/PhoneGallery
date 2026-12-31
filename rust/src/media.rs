@@ -193,9 +193,70 @@ pub fn dest_rel_path(name: &str, phone_path: &str, dt: &NaiveDateTime, layout: &
     p
 }
 
+pub fn is_heic(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.ends_with(".heic") || n.ends_with(".heif")
+}
+
+/// EXIF orientation that means the same as the turn (irot) in the beginning of a HEIC file; 1 if there is none.
+pub fn heic_turn(head: &[u8]) -> u8 {
+    let k = head.windows(8).position(|w| w == b"\0\0\0\x09irot");
+    match k.and_then(|k| head.get(k + 8)).map(|b| b & 3) {
+        Some(1) => 8,
+        Some(2) => 3,
+        Some(3) => 6,
+        _ => 1,
+    }
+}
+
+/// iPhones give thumbnails of HEIC photos lying on their side. Writes the orientation into the JPEG, the browser
+/// turns it. The same in media.py.
+pub fn turn_thumb(jpg: Vec<u8>, orientation: u8) -> Vec<u8> {
+    if orientation == 1 || !jpg.starts_with(b"\xff\xd8") {
+        return jpg;
+    }
+    let be = |i: usize| u16::from_be_bytes([jpg[i], jpg[i + 1]]) as usize;
+    let (mut rest, mut k) = (Vec::with_capacity(jpg.len()), 2);
+    while k + 9 <= jpg.len() && jpg[k] == 0xFF && jpg[k + 1] != 0xDA {
+        let end = (k + 2 + be(k + 2)).min(jpg.len());
+        if matches!(jpg[k + 1], 0xC0..=0xC2) && orientation != 3 && be(k + 5) > be(k + 7) {
+            return jpg; // upright already
+        }
+        if !(jpg[k + 1] == 0xE1 && &jpg[k + 4..k + 8] == b"Exif") {
+            rest.extend_from_slice(&jpg[k..end]);
+        }
+        k = end;
+    }
+    let mut out = b"\xff\xd8\xff\xe1\0\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0".to_vec();
+    out.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0]);
+    out.extend_from_slice(&rest);
+    out.extend_from_slice(&jpg[k..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turned_thumbs() {
+        assert_eq!(heic_turn(b"..\0\0\0\x09irot\x03.."), 6);
+        assert_eq!(heic_turn(b"..\0\0\0\x09irot"), 1);
+        assert_eq!(heic_turn(b""), 1);
+        // SOI, an old Exif, SOF0 120x160, SOS
+        let sof = |h: u8, w: u8| [b"\xff\xc0\0\x0b\x08\0".as_slice(), &[h, 0, w], b"\x01\x01\x11\0\xff\xda\0\x02data\xff\xd9"].concat();
+        let jpg = |h, w| [b"\xff\xd8\xff\xe1\0\x08Exif\0\0".as_slice(), &sof(h, w)].concat();
+        let t = turn_thumb(jpg(120, 160), 6);
+        assert_eq!(t.windows(4).filter(|w| w == b"Exif").count(), 1);
+        assert_eq!((t.len(), t[31]), (2 + 36 + sof(120, 160).len(), 6));
+        assert!(t.ends_with(&sof(120, 160)));
+        assert_eq!(turn_thumb(jpg(160, 120), 6), jpg(160, 120));
+        assert_eq!(turn_thumb(jpg(120, 160), 1), jpg(120, 160));
+        assert_eq!(turn_thumb(b"png".to_vec(), 6), b"png");
+        for n in 0..40 {
+            turn_thumb(jpg(120, 160)[..n.min(35)].to_vec(), 6); // cut short: no panic
+        }
+    }
 
     #[test]
     fn received_names() {

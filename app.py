@@ -429,7 +429,8 @@ def hidden(it):
 # ---------------------------------------------------------------- thumbnails / preview
 def thumb_cache_path(it):
     safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in it["name"])
-    return os.path.join(THUMB_DIR, f"{safe}_{it['size']}.jpg")
+    turned = "_t" if media.is_heic(it["name"]) else ""  # up to 0.6.0 these were kept lying on their side
+    return os.path.join(THUMB_DIR, f"{safe}_{it['size']}{turned}.jpg")
 
 
 _ff_lock = threading.Semaphore(2)
@@ -479,6 +480,10 @@ def get_thumb(it):
     if it["kind"] == "image" or netphone.is_net(S.serial):  # the app on the phone makes video thumbnails too
         try:
             data = S.device.read_all(it["oid"], thumb=True)
+            if data and media.is_heic(it["name"]) and not netphone.is_net(S.serial):
+                chunks = S.device.read_chunks(it["oid"])  # only the beginning, the turn is written there
+                data = media.turn_thumb(data, media.heic_turn(next(chunks, b"")))
+                chunks.close()
             if data:
                 with open(cp, "wb") as f:
                     f.write(data)

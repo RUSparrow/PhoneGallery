@@ -141,3 +141,32 @@ def dest_rel_path(item, layout):
     if layout == "phone":
         return os.path.join(*item["path"].split("/"), item["name"])
     return os.path.join(f"{dt:%Y}", f"{dt:%Y-%m}", item["name"])
+
+
+def is_heic(name):
+    return name.lower().endswith((".heic", ".heif"))
+
+
+def heic_turn(head):
+    """EXIF orientation that means the same as the turn (irot) in the beginning of a HEIC file; 1 if there is none."""
+    k = head.find(b"\0\0\0\x09irot")
+    return {1: 8, 2: 3, 3: 6}.get(head[k + 8] & 3, 1) if 0 <= k < len(head) - 8 else 1
+
+
+def turn_thumb(jpg, orientation):
+    """iPhones give thumbnails of HEIC photos lying on their side. Writes the orientation into the JPEG, the browser
+    turns it. The same in rust/src/media.rs."""
+    if orientation == 1 or jpg[:2] != b"\xff\xd8":
+        return jpg
+    rest, k = b"", 2
+    while k + 9 <= len(jpg) and jpg[k] == 0xFF and jpg[k + 1] != 0xDA:
+        n = 2 + int.from_bytes(jpg[k + 2:k + 4], "big")
+        if jpg[k + 1] in (0xC0, 0xC1, 0xC2):
+            h, w = int.from_bytes(jpg[k + 5:k + 7], "big"), int.from_bytes(jpg[k + 7:k + 9], "big")
+            if orientation != 3 and h > w:
+                return jpg  # upright already
+        if not (jpg[k + 1] == 0xE1 and jpg[k + 4:k + 8] == b"Exif"):
+            rest += jpg[k:k + n]
+        k += n
+    exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0" + bytes([orientation]) + b"\0\0\0\0\0\0"
+    return b"\xff\xd8\xff\xe1" + (len(exif) + 2).to_bytes(2, "big") + exif + rest + jpg[k:]
